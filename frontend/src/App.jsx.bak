@@ -1,0 +1,946 @@
+import React, { useState, useEffect } from 'react';
+import axios from 'axios';
+import {
+    Trophy,
+    Calendar,
+    Users,
+    Search,
+    TrendingUp,
+    ChevronRight,
+    Activity,
+    BarChart3,
+    Filter,
+    RefreshCw,
+    LayoutDashboard,
+    X,
+    Trash2,
+    Settings,
+    Check
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+import PCAPlot from './components/PCAPlot';
+import RadarStats from './components/RadarStats';
+import BarChart from './components/BarChart';
+
+const MASTER_STATS_OPTIONS = [
+    'pts_pg', 'ast_pg', 'trb_pg', 'stl_pg', 'blk_pg', 'tov_pg', 'pf_pg',
+    'fg_pct', 'fg3_pct', 'ft_pct', 'ts_pct', 'usg_pct', 'bpm', 'gmsc', 'darko_lite',
+    'plus_minus_pg', 'ortg', 'drtg', 'ast_pct', 'trb_pct', 'stl_pct', 'blk_pct', 'tov_pct',
+    'all_stat_pg', 'missed_shots_pg'
+];
+
+const App = () => {
+    const [view, setView] = useState('dashboard'); // dashboard, game, custom
+    const [loading, setLoading] = useState(false);
+    const [games, setGames] = useState([]);
+    const [analysisData, setAnalysisData] = useState(null);
+    const [selectedGame, setSelectedGame] = useState(null);
+    const [selectedPlayers, setSelectedPlayers] = useState([]);
+    const [date, setDate] = useState('');
+
+    // Radar settings
+    const [selectedRadarStats, setSelectedRadarStats] = useState(['pts_pg', 'ast_pg', 'trb_pg', 'stl_pg', 'blk_pg']);
+    const [showStatEditor, setShowStatEditor] = useState(false);
+
+    // PCA Settings - Initialize with all comprehensive stats
+    const [selectedPcaStats, setSelectedPcaStats] = useState(MASTER_STATS_OPTIONS);
+    const [showPcaConfig, setShowPcaConfig] = useState(false);
+    const [minMinutesPca, setMinMinutesPca] = useState(0);
+
+    // Custom Analysis params
+    const [startDate, setStartDate] = useState(() => {
+        const d = new Date();
+        d.setMonth(d.getMonth() - 1);
+        return d.toISOString().split('T')[0];
+    });
+    const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
+    const [minMinutes, setMinMinutes] = useState(0);
+
+    // Player Compare params
+    const [playerSearch, setPlayerSearch] = useState('');
+    const [playerSuggestions, setPlayerSuggestions] = useState([]);
+    const [selectedComparePlayer, setSelectedComparePlayer] = useState(null);
+    const [maxGames, setMaxGames] = useState(75);
+    const [compareMinMinutes, setCompareMinMinutes] = useState(0);
+    const [excludedDecades, setExcludedDecades] = useState([]);
+    const [compareData, setCompareData] = useState(null);
+    const [compareLoading, setCompareLoading] = useState(false);
+    const [activeBarChartTab, setActiveBarChartTab] = useState(null);
+
+    useEffect(() => {
+        fetchLatestGames();
+    }, [date]);
+
+
+
+    useEffect(() => {
+        // Initialize bar chart tab to first stat when analysis data loads
+        if (analysisData?.loadings && analysisData.loadings.length > 0 && !activeBarChartTab) {
+            setActiveBarChartTab(analysisData.loadings[0].feature);
+        }
+    }, [analysisData]);
+
+    const fetchLatestGames = async () => {
+        try {
+            const url = date ? `/api/games?date=${date}` : '/api/games';
+            const res = await axios.get(url);
+            setGames(res.data);
+            if (res.data.length > 0 && !date) {
+                setDate(res.data[0].date_str);
+            }
+        } catch (err) {
+            console.error("Error fetching games:", err);
+            setGames([]);
+        }
+    };
+
+    const handleGameSelect = async (gameId) => {
+        const game = games.find(g => g.game_id === gameId);
+        if (!game) return;
+
+        setLoading(true);
+        setSelectedGame(game);
+        try {
+            const statsParam = selectedPcaStats.join(',');
+            const res = await axios.get(`/api/analyze?game_id=${gameId}&stats=${statsParam}&min_minutes=${minMinutes}`);
+            if (res.data.error) {
+                console.error("Analysis error:", res.data.error);
+                setAnalysisData(null);
+            } else {
+                setAnalysisData(res.data);
+                setSelectedPlayers([]);
+                if (res.data.available_stats) {
+                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+                }
+            }
+        } catch (err) {
+            console.error("Error fetching analysis:", err);
+            setAnalysisData(null);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleCustomAnalyze = async () => {
+        setLoading(true);
+        try {
+            const statsParam = selectedPcaStats.join(',');
+            const res = await axios.get(`/api/analyze`, {
+                params: {
+                    start_date: startDate,
+                    end_date: endDate,
+                    min_minutes: minMinutesPca,
+                    stats: statsParam
+                }
+            });
+            if (res.data.error) {
+                console.error("Custom analysis error:", res.data.error);
+                setAnalysisData(null);
+            } else {
+                setAnalysisData(res.data);
+                setSelectedPlayers([]);
+                if (res.data.available_stats) {
+                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+                }
+            }
+        } catch (err) {
+            console.error("Error during custom analysis:", err);
+            setAnalysisData(null);
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handlePlayerSelect = (player) => {
+        if (!player) {
+            setSelectedPlayers([]);
+            return;
+        }
+        setSelectedPlayers(prev => {
+            const exists = prev.find(p => p.player === player.player);
+            if (exists) {
+                return prev.filter(p => p.player !== player.player);
+            } else {
+                return [...prev, player];
+            }
+        });
+    };
+
+    const removePlayer = (playerName) => {
+        setSelectedPlayers(prev => prev.filter(p => p.player !== playerName));
+    };
+
+    const clearSelection = () => {
+        setSelectedPlayers([]);
+    };
+
+    const toggleRadarStat = (stat) => {
+        setSelectedRadarStats(prev => {
+            if (prev.includes(stat)) {
+                if (prev.length <= 3) return prev;
+                return prev.filter(s => s !== stat);
+            } else {
+                return [...prev, stat];
+            }
+        });
+    };
+
+    const togglePcaStat = (stat) => {
+        setSelectedPcaStats(prev => {
+            if (prev.includes(stat)) {
+                if (prev.length <= 2) return prev;
+                return prev.filter(s => s !== stat);
+            } else {
+                return [...prev, stat];
+            }
+        });
+    };
+
+    // Player Compare handlers
+    const searchPlayers = async (searchTerm) => {
+        if (!searchTerm || searchTerm.length < 2) {
+            setPlayerSuggestions([]);
+            return;
+        }
+        try {
+            const res = await axios.get(`/api/players?search=${encodeURIComponent(searchTerm)}`);
+            setPlayerSuggestions(res.data);
+        } catch (err) {
+            console.error("Error searching players:", err);
+            setPlayerSuggestions([]);
+        }
+    };
+
+    const handlePlayerSearchChange = (value) => {
+        setPlayerSearch(value);
+        // Debounce search
+        const timeoutId = setTimeout(() => searchPlayers(value), 300);
+        return () => clearTimeout(timeoutId);
+    };
+
+    const selectComparePlayer = (player) => {
+        setSelectedComparePlayer(player);
+        setPlayerSearch(player.player);
+        setPlayerSuggestions([]);
+        // Set max games to player's total career games
+        setMaxGames(player.total_games);
+        // Set min minutes to 50% of player's total career minutes
+        setCompareMinMinutes(Math.floor(player.total_minutes * 0.5));
+    };
+
+    const toggleDecade = (decade) => {
+        setExcludedDecades(prev => {
+            if (prev.includes(decade)) {
+                return prev.filter(d => d !== decade);
+            } else {
+                return [...prev, decade];
+            }
+        });
+    };
+
+    const handleCompareAnalyze = async () => {
+        if (!selectedComparePlayer) {
+            alert("Please select a player to compare");
+            return;
+        }
+
+        setCompareLoading(true);
+        try {
+            const statsParam = selectedPcaStats.join(',');
+            const excludedParam = excludedDecades.join(',');
+            const res = await axios.get(`/api/compare`, {
+                params: {
+                    player: selectedComparePlayer.player,
+                    max_games: maxGames,
+                    min_minutes: compareMinMinutes,
+                    stats: statsParam,
+                    excluded_decades: excludedParam || undefined
+                }
+            });
+            if (res.data.error) {
+                console.error("Compare error:", res.data.error);
+                setCompareData(null);
+            } else {
+                setCompareData(res.data);
+                setSelectedPlayers([]);
+                if (res.data.available_stats) {
+                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+                }
+            }
+        } catch (err) {
+            console.error("Error during player comparison:", err);
+            setCompareData(null);
+            alert("Error comparing player. Please try again.");
+        } finally {
+            setCompareLoading(false);
+        }
+    };
+
+    const cleanLabel = (label) => {
+        if (!label) return '';
+        return label.toUpperCase()
+            .replace('_PG', '')
+            .replace('PTS', 'POINTS')
+            .replace('AST', 'ASSISTS')
+            .replace('TRB', 'REBOUNDS')
+            .replace('GMSC', 'GAME SCORE')
+            .replace('STL', 'STEALS')
+            .replace('BLK', 'BLOCKS')
+            .replace('TOV', 'TURNOVERS')
+            .replace('FG_PCT', 'FG%')
+            .replace('FG3_PCT', '3P%')
+            .replace('FT_PCT', 'FT%')
+            .replace('TS_PCT', 'TS%')
+            .replace('PLUS_MINUS', '+/-')
+            .replace('USG_PCT', 'USAGE%');
+    };
+
+    const pcaOptionsToRender = analysisData?.all_numeric_stats || MASTER_STATS_OPTIONS;
+
+    return (
+        <div className="min-h-screen bg-[#0a0a0c] text-slate-200 font-sans text-xs">
+            {/* Top Navigation */}
+            <nav className="border-b border-white/5 glass sticky top-0 z-30">
+                <div className="max-w-7xl mx-auto px-8 py-4">
+                    <div className="flex items-center justify-between">
+                        {/* Logo */}
+                        <div className="flex items-center gap-3">
+                            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-400 to-indigo-600 flex items-center justify-center shadow-lg shadow-primary-500/20">
+                                <Activity className="w-6 h-6 text-white" />
+                            </div>
+                            <h1 className="text-lg font-bold font-display tracking-tight text-white">NBA VIZ <span className="text-primary-400">2.0</span></h1>
+                        </div>
+
+                        {/* Navigation Tabs */}
+                        <div className="flex gap-2">
+                            <button
+                                onClick={() => { setView('game'); setSelectedPlayers([]); }}
+                                className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'game' || view === 'dashboard'
+                                    ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                    }`}
+                            >
+                                Single Game
+                            </button>
+                            <button
+                                onClick={() => { setView('custom'); setSelectedPlayers([]); }}
+                                className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'custom'
+                                    ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                    }`}
+                            >
+                                Date Range
+                            </button>
+                            <button
+                                onClick={() => { setView('compare'); setSelectedPlayers([]); }}
+                                className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'compare'
+                                    ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                    }`}
+                            >
+                                Player Compare
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            </nav>
+
+            {/* Main Content */}
+            <main className="p-8 bg-gradient-premium min-h-screen">
+                <div className="max-w-7xl mx-auto">
+
+                    <AnimatePresence mode="wait">
+                        {view === 'dashboard' || view === 'game' ? (
+                            <motion.div key="game-view" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="space-y-8">
+                                {/* Configuration Form */}
+                                <div className="glass-card p-8 rounded-2xl border border-white/5">
+                                    <h2 className="text-2xl font-bold text-white mb-6">Single Game Visualization</h2>
+
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+                                        {/* Date Picker */}
+                                        <div className="space-y-2">
+                                            <label className="text-sm font-semibold text-slate-400">Select a date / month for games</label>
+                                            <input
+                                                type="date"
+                                                value={date}
+                                                onChange={(e) => setDate(e.target.value)}
+                                                className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-primary-500/50 transition-all text-white"
+                                            />
+                                        </div>
+
+                                        {/* Game Selector */}
+                                        <div className="space-y-2">
+                                            <label className="text-sm font-semibold text-slate-400">Select a game:</label>
+                                            <select
+                                                value={selectedGame?.game_id || ''}
+                                                onChange={(e) => {
+                                                    const game = games.find(g => g.game_id === e.target.value);
+                                                    setSelectedGame(game);
+                                                }}
+                                                className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-primary-500/50 transition-all text-white"
+                                            >
+                                                <option value="">Choose a game...</option>
+                                                {games.map(g => (
+                                                    <option key={g.game_id} value={g.game_id}>
+                                                        {new Date(g.date).toLocaleDateString()} - {g.visitor_team} {g.visitor_score}-{g.home_score} {g.home_team}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    </div>
+
+                                    {/* Statistics and Min Minutes - Side by Side */}
+                                    <div className="flex gap-6 mb-6">
+                                        {/* Statistics Multi-Select - 80% */}
+                                        <div className="flex-[0.8] space-y-2">
+                                            <div className="flex justify-between items-center">
+                                                <label className="text-sm font-semibold text-slate-400">Select statistics to be used for analysis</label>
+                                                <div className="flex gap-3">
+                                                    <button
+                                                        onClick={() => setSelectedPcaStats(MASTER_STATS_OPTIONS)}
+                                                        className="text-xs font-bold text-primary-400 hover:text-primary-300 transition-colors"
+                                                    >
+                                                        Select All
+                                                    </button>
+                                                    <button
+                                                        onClick={() => setSelectedPcaStats([])}
+                                                        className="text-xs font-bold text-slate-500 hover:text-slate-400 transition-colors"
+                                                    >
+                                                        Select None
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div className="flex flex-wrap gap-2">
+                                                {MASTER_STATS_OPTIONS.map(stat => (
+                                                    <button
+                                                        key={stat}
+                                                        onClick={() => togglePcaStat(stat)}
+                                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${selectedPcaStats.includes(stat)
+                                                            ? 'bg-red-500 text-white'
+                                                            : 'bg-white/5 text-slate-400 hover:bg-white/10'
+                                                            }`}
+                                                    >
+                                                        {cleanLabel(stat)}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        {/* Min Minutes Slider - 20% */}
+                                        <div className="flex-[0.2] space-y-2">
+                                            <label className="text-sm font-semibold text-slate-400">Min Minutes</label>
+                                            <input
+                                                type="range"
+                                                min="0"
+                                                max="48"
+                                                value={minMinutes}
+                                                onChange={(e) => setMinMinutes(e.target.value)}
+                                                className="w-full"
+                                            />
+                                            <div className="text-xs text-slate-500 text-center">{minMinutes} min</div>
+                                        </div>
+                                    </div>
+
+                                    {/* Submit Button */}
+                                    <button
+                                        onClick={() => selectedGame && handleGameSelect(selectedGame.game_id)}
+                                        disabled={!selectedGame || loading}
+                                        className="w-full bg-primary-500 hover:bg-primary-600 px-8 py-3 rounded-xl text-white font-bold transition-all disabled:opacity-50 shadow-lg shadow-primary-500/20"
+                                    >
+                                        {loading ? 'Processing...' : 'Submit'}
+                                    </button>
+                                </div>
+
+                                {/* Results */}
+                                {analysisData && !loading && (
+                                    <div className="space-y-8">
+                                        {/* PCA Plot and Comparative Profile */}
+                                        <div className="grid grid-cols-12 gap-6">
+                                            {/* Left: PCA Plot */}
+                                            <div className="col-span-12 lg:col-span-8">
+                                                <div className="glass-card p-6 rounded-2xl border border-white/5">
+                                                    <div className="h-[600px]">
+                                                        <PCAPlot
+                                                            data={analysisData.players}
+                                                            loadings={analysisData.loadings}
+                                                            globalTopDriver={analysisData.global_top_driver}
+                                                            onPlayerSelect={handlePlayerSelect}
+                                                            selectedPlayerNames={selectedPlayers.map(p => p.player)}
+                                                        />
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Right: Comparative Profile */}
+                                            <div className="col-span-12 lg:col-span-4 flex flex-col gap-6">
+                                                {selectedPlayers.length > 0 ? (
+                                                    <div className="glass-card rounded-2xl border border-white/5 h-[600px] flex flex-col overflow-hidden">
+                                                        {/* Header */}
+                                                        <div className="flex justify-between items-center px-6 py-4 border-b border-white/5">
+                                                            <h3 className="text-sm font-bold text-white uppercase tracking-wider">Comparative Profile</h3>
+                                                            <div className="flex gap-2">
+                                                                <button
+                                                                    onClick={() => setShowStatEditor(!showStatEditor)}
+                                                                    className="p-2 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition-all"
+                                                                    title="Configure attributes"
+                                                                >
+                                                                    <Settings size={18} />
+                                                                </button>
+                                                                <button
+                                                                    onClick={() => setSelectedPlayers([])}
+                                                                    className="p-2 rounded-lg hover:bg-rose-500/10 text-slate-400 hover:text-rose-400 transition-all"
+                                                                    title="Clear all"
+                                                                >
+                                                                    <Trash2 size={18} />
+                                                                </button>
+                                                            </div>
+                                                        </div>
+
+                                                        {/* Radar Chart */}
+                                                        <div className="flex-1 p-6 relative">
+                                                            <RadarStats
+                                                                players={selectedPlayers}
+                                                                selectedStats={selectedRadarStats}
+                                                                allPlayersData={analysisData.players}
+                                                            />
+
+                                                            {/* Settings Modal */}
+                                                            <AnimatePresence>
+                                                                {showStatEditor && (
+                                                                    <motion.div
+                                                                        initial={{ opacity: 0, scale: 0.95 }}
+                                                                        animate={{ opacity: 1, scale: 1 }}
+                                                                        exit={{ opacity: 0, scale: 0.95 }}
+                                                                        className="absolute inset-6 bg-[#0f0f12] border border-white/20 rounded-2xl p-6 z-30 shadow-2xl flex flex-col"
+                                                                    >
+                                                                        <div className="flex justify-between items-center mb-6">
+                                                                            <div>
+                                                                                <h4 className="text-sm font-bold text-white uppercase tracking-wider mb-1">Radar Attributes</h4>
+                                                                                <p className="text-xs text-slate-400">Sorted by model importance</p>
+                                                                            </div>
+                                                                            <button onClick={() => setShowStatEditor(false)} className="p-2 hover:bg-white/10 rounded-lg transition-all">
+                                                                                <X size={18} className="text-slate-400" />
+                                                                            </button>
+                                                                        </div>
+
+                                                                        <div className="grid grid-cols-2 gap-3 overflow-y-auto pr-2 custom-scrollbar flex-1">
+                                                                            {(analysisData.loadings || []).map((l, i) => (
+                                                                                <button
+                                                                                    key={l.feature}
+                                                                                    onClick={() => toggleRadarStat(l.feature)}
+                                                                                    className={`px-4 py-3 rounded-xl text-xs font-semibold text-left flex items-center justify-between transition-all border ${selectedRadarStats.includes(l.feature)
+                                                                                        ? 'bg-primary-500/15 border-primary-500/40 text-white shadow-lg shadow-primary-500/10'
+                                                                                        : 'bg-white/5 border-white/10 text-slate-400 hover:border-white/20 hover:bg-white/10'
+                                                                                        }`}
+                                                                                >
+                                                                                    <div className="flex flex-col gap-1">
+                                                                                        <span className="flex items-center gap-2">
+                                                                                            <span className="text-[10px] opacity-30 font-mono">#{i + 1}</span>
+                                                                                            {cleanLabel(l.feature)}
+                                                                                        </span>
+                                                                                        <span className={`text-[10px] font-mono ${selectedRadarStats.includes(l.feature) ? 'text-primary-400' : 'text-slate-600'}`}>
+                                                                                            {l.magnitude.toFixed(3)}
+                                                                                        </span>
+                                                                                    </div>
+                                                                                    {selectedRadarStats.includes(l.feature) && <Check size={14} className="text-primary-400" />}
+                                                                                </button>
+                                                                            ))}
+                                                                        </div>
+
+                                                                        <div className="mt-6 pt-4 border-t border-white/10 flex justify-between items-center">
+                                                                            <span className="text-xs text-slate-400 font-semibold">
+                                                                                {selectedRadarStats.length} selected
+                                                                            </span>
+                                                                            <button
+                                                                                onClick={() => setSelectedRadarStats(analysisData.loadings.slice(0, 5).map(l => l.feature))}
+                                                                                className="text-xs font-bold text-primary-400 hover:text-primary-300 px-4 py-2 rounded-lg hover:bg-primary-500/10 transition-all"
+                                                                            >
+                                                                                Reset to Top 5
+                                                                            </button>
+                                                                        </div>
+                                                                    </motion.div>
+                                                                )}
+                                                            </AnimatePresence>
+                                                        </div>
+
+                                                        {/* Player Legend */}
+                                                        <div className="px-6 py-4 border-t border-white/5 bg-black/20">
+                                                            <div className="flex flex-wrap gap-3">
+                                                                {selectedPlayers.map((player, index) => {
+                                                                    const radarColors = ["#38bdf8", "#818cf8", "#f472b6", "#fbbf24", "#34d399"];
+                                                                    const color = radarColors[index % radarColors.length];
+
+                                                                    return (
+                                                                        <div
+                                                                            key={player.player}
+                                                                            className="px-4 py-2 rounded-full border-2 transition-all"
+                                                                            style={{ 
+                                                                                borderColor: color,
+                                                                                color: color
+                                                                            }}
+                                                                            <div
+                                                                                className="w-2.5 h-2.5 rounded-full flex-shrink-0 shadow-lg"
+                                                                                style={{
+                                                                                    backgroundColor: color,
+                                                                                    boxShadow: `0 0 8px ${color}40`
+                                                                                }}
+                                                                            />
+                                                                            <span className="font-semibold text-white text-xs">{player.player}</span>
+                                                                            <button
+                                                                                onClick={() => setSelectedPlayers(prev => prev.filter(p => p.player !== player.player))}
+                                                                                className="ml-1 opacity-0 group-hover:opacity-100 hover:text-rose-400 text-slate-500 transition-all"
+                                                                            >
+                                                                                <X size={14} />
+                                                                            </button>
+                                                                        </div>
+                                                            );
+                                                                })}
+                                                        </div>
+                                                    </div>
+                                                    </div>
+                                            ) : (
+                                            <div className="glass-card p-8 rounded-2xl border border-dashed border-white/10 flex flex-col items-center justify-center text-center h-full min-h-[400px]">
+                                                <Users size={32} className="text-slate-500 mb-4 opacity-50" />
+                                                <h3 className="text-base font-bold text-white mb-2">Build Comparison</h3>
+                                                <p className="text-slate-400 text-sm max-w-xs">Click on players in the scatter plot to compare their stats</p>
+                                            </div>
+                                                )}
+                                        </div>
+                                    </div>
+
+                                        {/* Bar Charts - Full Width Below */}
+                                {analysisData.loadings && analysisData.loadings.length > 0 && (
+                                    <div className="glass-card rounded-2xl border border-white/5 overflow-hidden">
+                                        {/* Tabs */}
+                                        <div className="flex overflow-x-auto border-b border-white/10 bg-white/5">
+                                            {analysisData.loadings.map((loading) => (
+                                                <button
+                                                    key={loading.feature}
+                                                    onClick={() => setActiveBarChartTab(loading.feature)}
+                                                    className={`px-4 py-3 text-sm font-bold whitespace-nowrap transition-all border-b-2 ${activeBarChartTab === loading.feature
+                                                        ? 'border-primary-500 text-white bg-white/5'
+                                                        : 'border-transparent text-slate-400 hover:text-white'
+                                                        }`}
+                                                >
+                                                    {cleanLabel(loading.feature)}
+                                                </button>
+                                            ))}
+                                        </div>
+
+                                        {/* Bar Chart Content */}
+                                        <div className="p-6">
+                                            <BarChart
+                                                data={analysisData.players}
+                                                stat={activeBarChartTab}
+                                            />
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                    </motion.div>
+                    ) : view === 'custom' ? (
+                    <motion.div key="custom-view" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="space-y-8">
+                        <div className="glass-card p-6 rounded-2xl flex flex-wrap items-end gap-6 border border-white/5 shadow-xl">
+                            <div className="space-y-2">
+                                <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">Start Date</label>
+                                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2 outline-none focus:border-primary-500/50 transition-all" />
+                            </div>
+                            <div className="space-y-2">
+                                <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">End Date</label>
+                                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2 outline-none focus:border-primary-500/50 transition-all" />
+                            </div>
+                            <div className="space-y-2">
+                                <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">Min Minutes</label>
+                                <input type="number" value={minMinutes} onChange={(e) => setMinMinutes(e.target.value)} className="w-32 bg-white/5 border border-white/10 rounded-xl px-4 py-2 outline-none focus:border-primary-500/50 transition-all" />
+                            </div>
+                            <button onClick={handleCustomAnalyze} disabled={loading} className="bg-primary-500 hover:bg-primary-600 px-8 py-2 rounded-xl text-white font-bold transition-all disabled:opacity-50 shadow-lg shadow-primary-500/20 active:scale-95">{loading ? 'Processing...' : 'Run Analysis'}</button>
+                        </div>
+                        {analysisData && !loading ? (
+                            <div className="grid grid-cols-12 gap-8">
+                                <div className="col-span-12 xl:col-span-8 h-[600px]">
+                                    <PCAPlot data={analysisData.players} loadings={analysisData.loadings} globalTopDriver={analysisData.global_top_driver} onPlayerSelect={handlePlayerSelect} selectedPlayerNames={selectedPlayers.map(p => p.player)} />
+                                </div>
+                                <div className="col-span-12 xl:col-span-4 flex flex-col gap-6">
+                                    {selectedPlayers.length > 0 ? (
+                                        <>
+                                            <div className="relative group">
+                                                <RadarStats players={selectedPlayers} selectedStats={selectedRadarStats} allPlayersData={analysisData.players} />
+                                                <button onClick={() => setShowStatEditor(!showStatEditor)} className="absolute top-6 right-6 p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-all z-20"><Settings size={16} /></button>
+                                                <AnimatePresence>
+                                                    {showStatEditor && (
+                                                        <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.95 }} className="absolute inset-x-6 top-16 bg-[#16161a] border border-white/10 rounded-2xl p-4 z-30 shadow-2xl max-h-[300px] overflow-y-auto">
+                                                            <div className="flex justify-between items-center mb-4">
+                                                                <h4 className="text-[10px] font-bold text-primary-400 uppercase tracking-widest">Radar Attributes</h4>
+                                                                <button onClick={() => setShowStatEditor(false)}><X size={14} /></button>
+                                                            </div>
+                                                            <div className="grid grid-cols-2 gap-2">
+                                                                {(analysisData.available_stats || selectedRadarStats).map((stat, i) => (
+                                                                    <button key={stat} onClick={() => toggleRadarStat(stat)} className={`px-2 py-1.5 rounded-lg text-[10px] font-bold text-left flex items-center justify-between transition-all border ${selectedRadarStats.includes(stat) ? 'bg-primary-500/20 border-primary-500/50 text-white' : 'bg-white/5 border-transparent text-slate-500 hover:border-white/10'}`}>
+                                                                        <span className="flex items-center gap-2"><span className="text-[8px] opacity-30">{i + 1}</span> {cleanLabel(stat)}</span>
+                                                                        {selectedRadarStats.includes(stat) && <Check size={10} />}
+                                                                    </button>
+                                                                ))}
+                                                            </div>
+                                                        </motion.div>
+                                                    )}
+                                                </AnimatePresence>
+                                            </div>
+                                            <div className="glass-card p-6 rounded-2xl flex-1 border border-white/10">
+                                                <div className="flex justify-between items-center mb-6">
+                                                    <h3 className="font-bold text-slate-400 uppercase tracking-widest">Selected Group</h3>
+                                                    <button onClick={clearSelection} className="text-rose-500 hover:text-rose-400"><Trash2 size={16} /></button>
+                                                </div>
+                                                <div className="space-y-2">
+                                                    {selectedPlayers.map(p => (
+                                                        <div key={p.player} className="flex items-center justify-between p-3 rounded-xl bg-white/5 group border border-transparent hover:border-white/10 transition-all font-bold">
+                                                            <span className="text-white">{p.player} ({p.gp}G)</span>
+                                                            <button onClick={() => removePlayer(p.player)} className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-500"><X size={14} /></button>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                        </>
+                                    ) : (
+                                        <div className="h-[400px] flex flex-col items-center justify-center glass-card rounded-2xl text-slate-500 text-center px-8 border border-white/5">
+                                            <Users size={48} className="mb-4 opacity-10" /><p className="font-bold uppercase tracking-widest opacity-50">Select Players on the Map</p>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        ) : null}
+                    </motion.div>
+                    ) : view === 'compare' ? (
+                    <motion.div key="compare-view" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="space-y-8">
+                        <div className="glass-card p-6 rounded-2xl border border-white/5 shadow-xl">
+                            <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest mb-6">Player Career Comparison</h3>
+
+                            {/* Player Search */}
+                            <div className="space-y-4">
+                                {!selectedComparePlayer ? (
+                                    <div className="relative">
+                                        <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px] mb-2 block">Search Player</label>
+                                        <input
+                                            type="text"
+                                            value={playerSearch}
+                                            onChange={(e) => handlePlayerSearchChange(e.target.value)}
+                                            placeholder="Start typing player name..."
+                                            className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-primary-500/50 transition-all"
+                                        />
+                                        {playerSuggestions.length > 0 && (
+                                            <div className="absolute top-full left-0 right-0 mt-2 bg-[#16161a] border border-white/10 rounded-xl shadow-2xl max-h-64 overflow-y-auto z-50">
+                                                {playerSuggestions.map((player, idx) => (
+                                                    <button
+                                                        key={idx}
+                                                        onClick={() => selectComparePlayer(player)}
+                                                        className="w-full px-4 py-3 text-left hover:bg-white/5 transition-all border-b border-white/5 last:border-0"
+                                                    >
+                                                        <div className="font-bold text-white">{player.player}</div>
+                                                        <div className="text-[10px] text-slate-500">{player.total_games} games • {new Date(player.first_game).getFullYear()} - {new Date(player.last_game).getFullYear()}</div>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                ) : (
+                                    <div className="bg-primary-500/10 border border-primary-500/30 rounded-xl p-4">
+                                        <div className="flex justify-between items-center">
+                                            <div>
+                                                <div className="font-bold text-white text-lg">{selectedComparePlayer.player}</div>
+                                                <div className="text-[10px] text-primary-400 font-bold uppercase tracking-wider">
+                                                    {selectedComparePlayer.total_games} Career Games
+                                                </div>
+                                            </div>
+                                            <button
+                                                onClick={() => {
+                                                    setSelectedComparePlayer(null);
+                                                    setPlayerSearch('');
+                                                    setCompareData(null);
+                                                }}
+                                                className="p-2 hover:bg-white/10 rounded-lg transition-all"
+                                            >
+                                                <X size={16} />
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            {selectedComparePlayer && (
+                                <>
+                                    {/* Games Slider */}
+                                    <div className="mt-6 space-y-2">
+                                        <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">
+                                            Games to Analyze: {maxGames}
+                                        </label>
+                                        <input
+                                            type="range"
+                                            min="10"
+                                            max={selectedComparePlayer.total_games}
+                                            value={maxGames}
+                                            onChange={(e) => setMaxGames(Number(e.target.value))}
+                                            className="w-full"
+                                        />
+                                        <p className="text-[9px] text-slate-600">Analyze first {maxGames} games of career</p>
+                                    </div>
+
+                                    {/* Min Minutes Filter */}
+                                    <div className="mt-4 space-y-2">
+                                        <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">Min Total Minutes</label>
+                                        <input
+                                            type="number"
+                                            value={compareMinMinutes}
+                                            onChange={(e) => setCompareMinMinutes(Number(e.target.value))}
+                                            className="w-32 bg-white/5 border border-white/10 rounded-xl px-4 py-2 outline-none focus:border-primary-500/50 transition-all"
+                                        />
+                                        <p className="text-[9px] text-slate-600">Default: 50% of {selectedComparePlayer.player}'s total minutes ({Math.floor(selectedComparePlayer.total_minutes * 0.5).toLocaleString()})</p>
+                                    </div>
+
+                                    {/* Era Filter */}
+                                    <div className="mt-6 space-y-3">
+                                        <label className="font-semibold text-slate-500 uppercase tracking-widest text-[10px]">Exclude Eras</label>
+                                        <div className="grid grid-cols-4 gap-2">
+                                            {[1960, 1970, 1980, 1990, 2000, 2010, 2020].map(decade => (
+                                                <button
+                                                    key={decade}
+                                                    onClick={() => toggleDecade(decade)}
+                                                    className={`px-3 py-2 rounded-lg text-[10px] font-bold transition-all border ${excludedDecades.includes(decade)
+                                                        ? 'bg-white/5 border-white/10 text-slate-500 line-through'
+                                                        : 'bg-primary-500/20 border-primary-500/50 text-primary-400'
+                                                        }`}
+                                                >
+                                                    {decade}s
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <p className="text-[9px] text-slate-600">Click to exclude players from specific decades</p>
+                                    </div>
+
+                                    {/* Run Analysis Button */}
+                                    <button
+                                        onClick={handleCompareAnalyze}
+                                        disabled={compareLoading}
+                                        className="w-full mt-6 bg-primary-500 hover:bg-primary-600 px-8 py-3 rounded-xl text-white font-bold transition-all disabled:opacity-50 shadow-lg shadow-primary-500/20 active:scale-95"
+                                    >
+                                        {compareLoading ? 'Analyzing...' : 'Find Similar Players'}
+                                    </button>
+                                </>
+                            )}
+                        </div>
+
+                        {/* Results */}
+                        {compareData && !compareLoading && (
+                            <div className="grid grid-cols-12 gap-8">
+                                {/* Left: PCA Scatter Plot */}
+                                <div className="col-span-12 xl:col-span-8 h-[700px]">
+                                    <PCAPlot
+                                        data={compareData.players}
+                                        loadings={compareData.loadings}
+                                        globalTopDriver={null}
+                                        onPlayerSelect={handlePlayerSelect}
+                                        selectedPlayerNames={selectedPlayers.map(p => p.player)}
+                                        comparisonMode={true}
+                                        targetPlayer={compareData.target_player}
+                                        comparisonPlayers={compareData.comparison_players}
+                                    />
+                                </div>
+
+                                {/* Right: Comparative Profile & Comparison Group */}
+                                <div className="col-span-12 xl:col-span-4 flex flex-col gap-6">
+                                    {/* Radar Chart - Comparative Profile */}
+                                    <div className="relative group">
+                                        <RadarStats
+                                            players={[
+                                                compareData.players.find(p => p.player === compareData.target_player),
+                                                ...compareData.comparison_players.map(name =>
+                                                    compareData.players.find(p => p.player === name)
+                                                ).filter(Boolean)
+                                            ].filter(Boolean)}
+                                            selectedStats={selectedRadarStats}
+                                            allPlayersData={compareData.players}
+                                        />
+                                        <button
+                                            onClick={() => setShowStatEditor(!showStatEditor)}
+                                            className="absolute top-6 right-6 p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-all z-20"
+                                        >
+                                            <Settings size={16} />
+                                        </button>
+                                        <AnimatePresence>
+                                            {showStatEditor && (
+                                                <motion.div
+                                                    initial={{ opacity: 0, scale: 0.95 }}
+                                                    animate={{ opacity: 1, scale: 1 }}
+                                                    exit={{ opacity: 0, scale: 0.95 }}
+                                                    className="absolute inset-x-6 top-16 bg-[#16161a] border border-white/10 rounded-2xl p-4 z-30 shadow-2xl max-h-[300px] overflow-y-auto"
+                                                >
+                                                    <div className="flex justify-between items-center mb-4">
+                                                        <h4 className="text-[10px] font-bold text-primary-400 uppercase tracking-widest">Radar Attributes</h4>
+                                                        <button onClick={() => setShowStatEditor(false)}><X size={14} /></button>
+                                                    </div>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        {(compareData.available_stats || selectedRadarStats).map((stat, i) => (
+                                                            <button
+                                                                key={stat}
+                                                                onClick={() => toggleRadarStat(stat)}
+                                                                className={`px-2 py-1.5 rounded-lg text-[10px] font-bold text-left flex items-center justify-between transition-all border ${selectedRadarStats.includes(stat) ? 'bg-primary-500/20 border-primary-500/50 text-white' : 'bg-white/5 border-transparent text-slate-500 hover:border-white/10'}`}
+                                                            >
+                                                                <span className="flex items-center gap-2">
+                                                                    <span className="text-[8px] opacity-30">{i + 1}</span> {cleanLabel(stat)}
+                                                                </span>
+                                                                {selectedRadarStats.includes(stat) && <Check size={12} className="text-primary-400" />}
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                </motion.div>
+                                            )}
+                                        </AnimatePresence>
+                                    </div>
+
+                                    {/* Comparison Group List */}
+                                    <div className="glass-card p-6 rounded-2xl border border-white/5">
+                                        <div className="flex justify-between items-center mb-4">
+                                            <h3 className="text-[10px] font-bold text-primary-400 uppercase tracking-widest flex items-center gap-2">
+                                                <Users size={14} /> Comparison Group
+                                            </h3>
+                                        </div>
+                                        <div className="space-y-2">
+                                            {/* Target Player */}
+                                            <div className="flex items-center gap-3 p-3 rounded-lg bg-yellow-500/10 border border-yellow-500/30">
+                                                <div className="w-2 h-8 rounded-full bg-yellow-500 flex-shrink-0"></div>
+                                                <div className="flex-1">
+                                                    <div className="font-bold text-white text-sm">{compareData.target_player}</div>
+                                                    <div className="text-[9px] text-yellow-400 uppercase tracking-wider">Target</div>
+                                                </div>
+                                            </div>
+
+                                            {/* Comparison Players */}
+                                            {compareData.comparison_players.map((playerName, idx) => (
+                                                <div key={idx} className="flex items-center gap-3 p-3 rounded-lg bg-white/5 border border-white/5 hover:border-primary-500/30 transition-all">
+                                                    <div className="w-2 h-8 rounded-full bg-pink-500 flex-shrink-0"></div>
+                                                    <div className="flex-1">
+                                                        <div className="font-bold text-white text-sm">{playerName}</div>
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+                    </motion.div>
+                        ) : null}
+                </AnimatePresence >
+        </div >
+            </main >
+        </div >
+    );
+};
+
+const SidebarItem = ({ icon, label, active, onClick }) => (
+    <button onClick={onClick} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all duration-300 ${active ? 'bg-primary-500/10 text-primary-400 border border-primary-500/20 shadow-[0_0_20px_rgba(14,165,233,0.1)]' : 'text-slate-400 hover:text-white hover:bg-white/5 border border-transparent'}`}>
+        {icon}<span className="font-semibold tracking-tight">{label}</span>
+        {active && <motion.div layoutId="sidebar-active" className="ml-auto w-1.5 h-1.5 rounded-full bg-primary-500 shadow-[0_0_10px_rgba(14,165,233,0.5)]" />}
+    </button>
+);
+
+export default App;

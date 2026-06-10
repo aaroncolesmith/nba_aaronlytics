@@ -1,0 +1,14 @@
+node_modules
+dist
+venv
+.git
+.DS_Store
+__pycache__
+*.pyc
+*.pyo
+cache
+frontend/dist
+frontend/node_modules
+backend/venv
+backend/__pycache__
+backend/cache
