@@ -48,7 +48,7 @@ gcloud run deploy "$APP_NAME" \
     --platform managed \
     --region "$REGION" \
     --allow-unauthenticated \
-    --memory 2Gi \
+    --memory 4Gi \
     --port 8000
 
 echo "✅ Deployment Complete!"
