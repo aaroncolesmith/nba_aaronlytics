@@ -247,11 +247,32 @@ def fetch_missing_box_scores(games_df: pd.DataFrame, box_df: pd.DataFrame) -> pd
 # All new column names below are chosen to avoid colliding with any BBRef-native
 # raw column (which are left untouched). Working copies of raw columns used only
 # for computation are local variables, never written back to the raw columns.
+#
+# This exact list of names is what this function adds to df — kept explicit (rather
+# than diffing before/after) so it can also be used to strip a previous run's derived
+# columns before recomputing (see DERIVED_COLUMNS usage below). This script re-runs
+# daily against its own prior output, so box_df already carries these columns from
+# the last run; without stripping them first, the later merges below would collide
+# with the same-named existing columns and pandas would silently suffix them
+# (e.g. is_b2b -> is_b2b_x/is_b2b_y) instead of overwriting, breaking every column
+# reference downstream.
+DERIVED_COLUMNS = [
+    "has_plus_minus", "missed_shots", "all_stat", "darko_lite", "ast_to_tov",
+    "stocks", "net_rtg", "pts_per_shot", "ft_rate", "fg3a_rate", "floor_pct",
+    "wins", "win_pct", "on_court_mp", "on_court_plus_minus", "off_mp",
+    "off_court_plus_minus", "is_home", "pts_home", "pts_away", "is_b2b",
+    "pts_b2b", "pts_rest", "opponent", "is_strong_def", "pts_vs_strong_def",
+    "pts_vs_weak_def", "impact_share",
+]
+
+
 def add_derived_stats(box_df: pd.DataFrame, games_df: pd.DataFrame) -> pd.DataFrame:
     # Reset to a clean 0..n-1 index so the working Series computed below (pts, trb,
     # ...) stay positionally aligned with df across the several left-merges that
-    # follow (each merge emits a fresh RangeIndex in the same row order).
-    df = box_df.reset_index(drop=True).copy()
+    # follow (each merge emits a fresh RangeIndex in the same row order). Also drop
+    # any derived columns from a previous run (see DERIVED_COLUMNS comment above).
+    df = box_df.drop(columns=[c for c in DERIVED_COLUMNS if c in box_df.columns])
+    df = df.reset_index(drop=True).copy()
 
     # Local, zero-filled numeric copies of raw columns (mirrors the app's existing
     # fillna(0) convention for early eras where advanced stats weren't tracked) —
