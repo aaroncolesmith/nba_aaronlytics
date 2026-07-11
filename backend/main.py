@@ -50,8 +50,8 @@ app.add_middleware(
 # API Routes defined below...
 # ... (existing API routes)
 
-GAMES_URL = "https://github.com/aaroncolesmith/bbref/raw/refs/heads/main/data/nba_games.parquet"
-BOX_SCORES_URL = "https://github.com/aaroncolesmith/bbref/raw/refs/heads/main/data/nba_box_scores.parquet"
+GAMES_URL = "https://raw.githubusercontent.com/aaroncolesmith/nba_aaronlytics/data/nba_games.parquet"
+BOX_SCORES_URL = "https://raw.githubusercontent.com/aaroncolesmith/nba_aaronlytics/data/nba_box_scores.parquet"
 
 # Use system temp directory for caching (compatible with Cloud Run / Serverless)
 CACHE_DIR = os.path.join(tempfile.gettempdir(), "nba_cache")
@@ -66,7 +66,17 @@ MASTER_STATS_LIST = [
     # New advanced stats
     'stocks', 'net_rtg', 'pts_per_shot', 'ft_rate', 'fg3a_rate', 'efg_pct', 'floor_pct',
     # Wins & Value stats
-    'wins', 'win_pct', 'impact_share'
+    'wins', 'win_pct', 'impact_share',
+    # On/Off impact
+    'on_net_rtg', 'off_net_rtg', 'on_off_diff', 'pm_games_tracked',
+    # Consistency
+    'pts_cv',
+    # Home/Away split
+    'pts_home', 'pts_away', 'home_away_diff',
+    # Rest / back-to-back split
+    'pts_b2b', 'pts_rest', 'b2b_dropoff',
+    # Opponent-strength split
+    'pts_vs_strong_def', 'pts_vs_weak_def', 'opp_strength_diff'
 ]
 
 # Comprehensive stat definitions with formulas (sourced from Basketball Reference)
@@ -119,6 +129,30 @@ STAT_DEFINITIONS = {
     'wins': {'name': 'Team Wins', 'formula': 'Total games won while player active', 'description': 'Number of games where the player\'s team won'},
     'win_pct': {'name': 'Win %', 'formula': 'Wins / Games Played', 'description': 'The percentage of games played that resulted in a team win'},
     'impact_share': {'name': 'Impact Share', 'formula': '(PTS + TRB + AST + STL + BLK) / (Tm PTS + Tm TRB + Tm AST + Tm STL + Tm BLK)', 'description': 'The percentage of collective team counting stats produced by this player. Measures overall workload and contribution relative to teammates.'},
+
+    # On/Off Impact
+    'on_net_rtg': {'name': 'On-Court Net Rating', 'formula': '(Team point differential while player is on the floor / minutes on floor) × 48', 'description': "Team's net point differential per 48 minutes while this player is on the court. Null if box-score +/- wasn't tracked for any game in range (common before ~1996-97)"},
+    'off_net_rtg': {'name': 'Off-Court Net Rating', 'formula': '(Team point differential while player is off the floor / minutes off floor) × 48', 'description': "Team's net point differential per 48 minutes while this player is on the bench. Null if box-score +/- wasn't tracked for any game in range (common before ~1996-97)"},
+    'on_off_diff': {'name': 'On/Off Net Rating', 'formula': 'On-Court Net Rating − Off-Court Net Rating', 'description': 'How much better (positive) or worse (negative) the team performs with this player on the court vs. off it. Null if box-score +/- wasn\'t tracked for any game in range (common before ~1996-97)'},
+    'pm_games_tracked': {'name': '+/- Games Tracked', 'formula': 'Count of games in range with real box-score +/- data', 'description': 'How many of this player\'s games actually have +/- data. On/Off Net Rating is only computed from these games, and is null when this is 0'},
+
+    # Consistency
+    'pts_cv': {'name': 'Scoring Volatility %', 'formula': '(Standard deviation of points ÷ average points per game) × 100', 'description': 'How much a player\'s scoring swings relative to their own average, as a %. Lower means more consistent; higher means streakier — comparable across players regardless of scoring level'},
+
+    # Home/Away Split
+    'pts_home': {'name': 'Points (Home)', 'formula': 'Average points in home games', 'description': 'Average scoring in games played at home'},
+    'pts_away': {'name': 'Points (Away)', 'formula': 'Average points in road games', 'description': 'Average scoring in games played on the road'},
+    'home_away_diff': {'name': 'Home/Away Split', 'formula': 'Home PPG − Away PPG', 'description': 'Positive means the player scores more at home; negative means more on the road'},
+
+    # Rest / Back-to-Back Split
+    'pts_b2b': {'name': 'Points (Back-to-Back)', 'formula': 'Average points on the 2nd night of a back-to-back', 'description': 'Average scoring playing on zero days rest'},
+    'pts_rest': {'name': 'Points (Rested)', 'formula': 'Average points with 1+ days rest', 'description': 'Average scoring with at least one day of rest beforehand'},
+    'b2b_dropoff': {'name': 'Back-to-Back Dropoff', 'formula': 'Rested PPG − Back-to-Back PPG', 'description': 'How much scoring falls off on zero days rest. Positive means fatigue hurts this player; near zero or negative means they hold up fine'},
+
+    # Opponent-Strength Split
+    'pts_vs_strong_def': {'name': 'Points vs. Strong Defense', 'formula': 'Average points vs. opponents allowing fewer points than the season median', 'description': 'Average scoring against tougher, below-median-scoring-allowed defenses'},
+    'pts_vs_weak_def': {'name': 'Points vs. Weak Defense', 'formula': 'Average points vs. opponents allowing more points than the season median', 'description': 'Average scoring against weaker, above-median-scoring-allowed defenses'},
+    'opp_strength_diff': {'name': 'Opponent-Strength Split', 'formula': 'PPG vs. weak defenses − PPG vs. strong defenses', 'description': 'How much scoring inflates against weaker competition. A large positive value flags stats padded against bad defenses'},
 }
 
 async def download_file(url: str, filename: str):
@@ -194,72 +228,25 @@ async def load_box_scores_df():
     for col in num_cols:
         if col in df.columns:
             if col == 'plus_minus':
-                # Convert string like '+8' or '-2' to float
-                df[col] = df[col].astype(str).str.replace('+', '', regex=False).replace('None', '0')
-                df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+                # Box-score +/- wasn't tracked league-wide until the mid-90s (e.g. zero
+                # coverage for Michael Jordan's 1990-93 and 1995 seasons), so missing values
+                # must be tracked as missing rather than defaulted to 0 - defaulting to 0
+                # would silently claim "team was exactly even" for untracked minutes and
+                # corrupt the on/off net rating below (see has_plus_minus usage).
+                cleaned = df[col].astype(str).str.replace('+', '', regex=False)
+                numeric = pd.to_numeric(cleaned, errors='coerce')
+                df['has_plus_minus'] = numeric.notna()
+                df[col] = numeric.fillna(0)
             else:
                 df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
     
-    # --- NEW: Wins & Impact Share (calculated after numeric conversion for sum accuracy) ---
-    # Load games to determine winners and team context
-    games_df = await load_games_df()
-    games_df['winner'] = np.where(
-        games_df['home_score'] > games_df['visitor_score'],
-        games_df['home_team'],
-        games_df['visitor_team']
-    )
-    
-    # Merge winner info
-    df = df.merge(games_df[['game_id', 'winner']], on='game_id', how='left')
-    
-    # Wins/Losses
-    df['wins'] = (df['team'] == df['winner']).astype(int)
-    # win_pct at the game level is just the same as wins (1 or 0), will be averaged
-    df['win_pct'] = df['wins']
-    
-    # Team Totals for Impact Share
-    core_metrics = ['pts', 'trb', 'ast', 'stl', 'blk']
-    team_sums = df.groupby(['game_id', 'team'])[core_metrics].transform('sum')
-    
-    # Impact Share: % of team's total production in key categories
-    numerator = df['pts'] + df['trb'] + df['ast'] + df['stl'] + df['blk']
-    denominator = team_sums['pts'] + team_sums['trb'] + team_sums['ast'] + team_sums['stl'] + team_sums['blk']
-    df['impact_share'] = numerator / denominator.replace(0, 1)
-    # --- END NEW STATS ---
+    # Wins, on/off net-rating components, home/away & rest & opponent-strength splits,
+    # impact share, DARKO Lite, and the other per-game advanced stats used above are now
+    # precomputed in nba_box_scores.parquet by scripts/collect_nba.py (they're pure
+    # functions of a game's own box score + result, so there's no need to recompute them
+    # on every load) — they arrive already on `df` under the same column names used
+    # throughout this file (on_court_mp, pts_home, impact_share, darko_lite, etc.).
 
-    # Ensure calculated items exist
-    if 'missed_shots' not in df.columns:
-        df['missed_shots'] = (df['fga'].fillna(0) - df['fg'].fillna(0)) + (df['fta'].fillna(0) - df['ft'].fillna(0))
-    if 'all_stat' not in df.columns:
-        df['all_stat'] = df['pts'].fillna(0) + df['trb'].fillna(0) + df['ast'].fillna(0)
-    
-    # Recalculate Darko Lite to ensure accuracy using standardized names
-    df["darko_lite"] = (
-        0.25 * df.get("bpm", 0) +
-        0.20 * (df.get("ortg", 0) - df.get("drtg", 0)) +
-        0.15 * df.get("usg_pct", 0) +
-        0.15 * df.get("ts_pct", 0) +
-        0.10 * df.get("ast_pct", 0) +
-        0.10 * df.get("trb_pct", 0) +
-        0.05 * df.get("stl_pct", 0) +
-        0.05 * df.get("blk_pct", 0) -
-        0.05 * df.get("tov_pct", 0)
-    )
-    
-    # Calculate Assist to Turnover Ratio (AST/TO)
-    df["ast_to_tov"] = np.where(df["tov"] == 0, df["ast"], df["ast"] / df["tov"])
-    
-    # Calculate other advanced stats
-    df["stocks"] = df["stl"].fillna(0) + df["blk"].fillna(0)
-    df["net_rtg"] = df.get("ortg", 0) - df.get("drtg", 0)
-    df["pts_per_shot"] = np.where(df["fga"] == 0, 0, df["pts"] / df["fga"])
-    df["ft_rate"] = np.where(df["fga"] == 0, 0, df["fta"] / df["fga"])
-    df["fg3a_rate"] = np.where(df["fga"] == 0, 0, df["fg3a"] / df["fga"])
-    df["efg_pct"] = np.where(df["fga"] == 0, 0, (df["fg"] + 0.5 * df["fg3m"]) / df["fga"])
-    
-    floor_denominator = df["fga"] + df["tov"] + 0.44 * df["fta"]
-    df["floor_pct"] = np.where(floor_denominator == 0, 0, (df["fg"] + df["ft"] * 0.44) / floor_denominator)
-    
     _BOX_SCORES_CACHE = {
         'df': df,
         'timestamp': time.time()
@@ -272,6 +259,13 @@ async def load_box_scores_df():
 async def get_stat_definitions():
     """Get definitions and formulas for all statistics (for tooltips/documentation)"""
     return STAT_DEFINITIONS
+
+@app.get("/api/seasons")
+async def get_seasons():
+    """List available NBA seasons (for the player-season comparison picker)."""
+    games_df = await load_games_df()
+    seasons = sorted((int(s) for s in games_df['season'].dropna().unique()), reverse=True)
+    return {"seasons": seasons}
 
 @app.get("/api/games")
 async def get_games(date: Optional[str] = None):
@@ -372,11 +366,23 @@ async def compare_player(
             'all_stat': 'sum', 'missed_shots': 'sum', 'game_id': 'count',
             'team': lambda x: ', '.join(sorted(x.unique())),
             'year': lambda x: f"{x.min()}-{x.max()}" if x.min() != x.max() else str(x.min()),
-            'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean'
+            'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean',
+            'off_court_plus_minus': 'sum', 'off_mp': 'sum',
+            'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
+            'pts_home': 'mean', 'pts_away': 'mean',
+            'pts_b2b': 'mean', 'pts_rest': 'mean',
+            'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
         }
         agg_dict = {k: v for k, v in agg_rules.items() if k in df_filtered.columns}
         df_agg = df_filtered.groupby('player').agg(agg_dict).reset_index()
-        df_agg.rename(columns={'game_id': 'gp'}, inplace=True)
+        df_agg.rename(columns={'game_id': 'gp', 'has_plus_minus': 'pm_games_tracked'}, inplace=True)
+
+        # Scoring volatility: coefficient of variation (std / mean), not raw std dev, so a
+        # high-usage scorer's naturally larger point swings don't read as "more volatile"
+        # than a bench player who is actually far streakier relative to his own average.
+        pts_std = df_filtered.groupby('player')['pts'].std()
+        pts_mean_pg = df_agg['pts'] / df_agg['gp'].replace(0, 1)
+        df_agg['pts_cv'] = (df_agg['player'].map(pts_std).fillna(0) / pts_mean_pg.replace(0, 1)) * 100
         
         # STRICT GAMES FILTER: Comparison players must have at least as many games as target's analyzed block
         # Unless target has fewer games than max_games
@@ -417,6 +423,21 @@ async def compare_player(
         df_processed['efg_pct'] = (df_processed['fg'] + 0.5 * df_processed['fg3m']) / df_processed['fga'].replace(0, 1)
         floor_denom = df_processed['fga'] + df_processed['tov'] + 0.44 * df_processed['fta']
         df_processed['floor_pct'] = (df_processed['fg'] + df_processed['ft'] * 0.44) / floor_denom.replace(0, 1)
+
+        # On/Off Net Rating (per-48-minute team point differential with player on vs. off the
+        # floor). Only valid for games with real +/- data (pm_games_tracked > 0) - without
+        # that, both sides are null rather than a number computed from missing data.
+        has_pm_data = df_processed['pm_games_tracked'] > 0
+        on_net_rtg = (df_processed['on_court_plus_minus'] / df_processed['on_court_mp'].replace(0, 1)) * 48
+        off_net_rtg = (df_processed['off_court_plus_minus'] / df_processed['off_mp'].replace(0, 1)) * 48
+        df_processed['on_net_rtg'] = np.where(has_pm_data, on_net_rtg, np.nan)
+        df_processed['off_net_rtg'] = np.where(has_pm_data, off_net_rtg, np.nan)
+        df_processed['on_off_diff'] = df_processed['on_net_rtg'] - df_processed['off_net_rtg']
+
+        # Home/Away, Rest, and Opponent-Strength splits (all points-based)
+        df_processed['home_away_diff'] = df_processed['pts_home'] - df_processed['pts_away']
+        df_processed['b2b_dropoff'] = df_processed['pts_rest'] - df_processed['pts_b2b']
+        df_processed['opp_strength_diff'] = df_processed['pts_vs_weak_def'] - df_processed['pts_vs_strong_def']
 
         # PCA Stat Selection
         potential_inputs = []
@@ -505,7 +526,13 @@ async def compare_player(
         players_dict = df_processed.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
         for i in range(len(players_dict)):
             players_dict[i]['top_impact_stats'] = top_stats_list[i]
-        
+            # No real +/- data in this window - null out on/off rather than show a
+            # number computed from missing data (see has_plus_minus above)
+            if players_dict[i].get('pm_games_tracked', 0) == 0:
+                players_dict[i]['on_net_rtg'] = None
+                players_dict[i]['off_net_rtg'] = None
+                players_dict[i]['on_off_diff'] = None
+
         return {
             "players": players_dict,
             "loadings": loadings_list,
@@ -525,31 +552,41 @@ async def analyze(
     game_id: Optional[str] = None,
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    seasons: Optional[str] = None,
+    aggregate_by: str = "player",
     min_minutes_pct: float = 100,
     stats: Optional[str] = None
 ):
     df = await load_box_scores_df()
     games_df = await load_games_df()
-    
+
     if game_id:
         df = df[df['game_id'] == game_id].copy()
+    elif seasons:
+        # Discrete season-set population filter (e.g. comparing one player's 1995-96 season
+        # against a different player's 2001-02 season) - takes precedence over a continuous
+        # date range when both are somehow provided.
+        season_list = [int(s.strip()) for s in seasons.split(',') if s.strip()]
+        df = df[df['season'].isin(season_list)].copy()
     elif start_date and end_date:
         df = df.merge(games_df[['game_id', 'date']], on='game_id', suffixes=('', '_game'))
         if 'date' not in df.columns and 'date_game' in df.columns:
             df['date'] = df['date_game']
         df['date'] = pd.to_datetime(df['date'])
         df = df[(df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))]
-    
+
     if df.empty:
         return {"error": "No data found for criteria"}
 
     # First, add a date column if we're doing custom range analysis (for chronological team ordering)
-    if 'date' not in df.columns and (start_date or end_date):
+    if 'date' not in df.columns and (start_date or end_date or seasons):
         df = df.merge(games_df[['game_id', 'date']], on='game_id', how='left')
-    
+
     # Sort by player and date to ensure chronological team ordering
     if 'date' in df.columns:
         df = df.sort_values(['player', 'date'])
+
+    group_keys = ['player', 'season'] if aggregate_by == 'player_season' else ['player']
 
     # Aggregation rules
     agg_rules = {
@@ -561,14 +598,28 @@ async def analyze(
         'stl_pct': 'mean', 'blk_pct': 'mean', 'tov_pct': 'mean', 'darko_lite': 'mean',
         'all_stat': 'sum', 'missed_shots': 'sum', 'game_id': 'count',
         'team': lambda x: ','.join(x.unique()),  # Concatenate unique teams chronologically
-        'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean'
+        'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean',
+        'off_court_plus_minus': 'sum', 'off_mp': 'sum',
+        'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
+        'pts_home': 'mean', 'pts_away': 'mean',
+        'pts_b2b': 'mean', 'pts_rest': 'mean',
+        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
     }
     agg_dict = {k: v for k, v in agg_rules.items() if k in df.columns}
-    
-    # Group by player only, combining stats across all teams
-    df_agg = df.groupby('player').agg(agg_dict).reset_index()
-    df_agg.rename(columns={'game_id': 'gp'}, inplace=True)
-    
+
+    # Group by player (or player + season), combining stats across all teams within the group
+    df_agg = df.groupby(group_keys).agg(agg_dict).reset_index()
+    df_agg.rename(columns={'game_id': 'gp', 'has_plus_minus': 'pm_games_tracked'}, inplace=True)
+
+    # Scoring volatility: coefficient of variation (std / mean), not raw std dev, so a
+    # high-usage scorer's naturally larger point swings don't read as "more volatile"
+    # than a bench player who is actually far streakier relative to his own average.
+    pts_std = df.groupby(group_keys)['pts'].std().reset_index(name='pts_std')
+    df_agg = df_agg.merge(pts_std, on=group_keys, how='left')
+    pts_mean_pg = df_agg['pts'] / df_agg['gp'].replace(0, 1)
+    df_agg['pts_cv'] = (df_agg['pts_std'].fillna(0) / pts_mean_pg.replace(0, 1)) * 100
+    df_agg.drop(columns=['pts_std'], inplace=True)
+
     # Calculate minute percentile threshold
     current_threshold = 0.0
     players_before = len(df_agg)
@@ -625,6 +676,21 @@ async def analyze(
     df_processed['efg_pct'] = (df_processed['fg'] + 0.5 * df_processed['fg3m']) / df_processed['fga'].replace(0, 1)
     floor_denom = df_processed['fga'] + df_processed['tov'] + 0.44 * df_processed['fta']
     df_processed['floor_pct'] = (df_processed['fg'] + df_processed['ft'] * 0.44) / floor_denom.replace(0, 1)
+
+    # On/Off Net Rating (per-48-minute team point differential with player on vs. off the
+    # floor). Only valid for games with real +/- data (pm_games_tracked > 0) - without that,
+    # both sides are null rather than a number computed from missing data.
+    has_pm_data = df_processed['pm_games_tracked'] > 0
+    on_net_rtg = (df_processed['on_court_plus_minus'] / df_processed['on_court_mp'].replace(0, 1)) * 48
+    off_net_rtg = (df_processed['off_court_plus_minus'] / df_processed['off_mp'].replace(0, 1)) * 48
+    df_processed['on_net_rtg'] = np.where(has_pm_data, on_net_rtg, np.nan)
+    df_processed['off_net_rtg'] = np.where(has_pm_data, off_net_rtg, np.nan)
+    df_processed['on_off_diff'] = df_processed['on_net_rtg'] - df_processed['off_net_rtg']
+
+    # Home/Away, Rest, and Opponent-Strength splits (all points-based)
+    df_processed['home_away_diff'] = df_processed['pts_home'] - df_processed['pts_away']
+    df_processed['b2b_dropoff'] = df_processed['pts_rest'] - df_processed['pts_b2b']
+    df_processed['opp_strength_diff'] = df_processed['pts_vs_weak_def'] - df_processed['pts_vs_strong_def']
 
     # PCA Setup - Dynamic stat selection based on actual data variance
     # Build comprehensive list of all available numeric stats, prioritizing _pg versions
@@ -718,6 +784,21 @@ async def analyze(
     players_dict = df_processed.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
     for i in range(len(players_dict)):
         players_dict[i]['top_impact_stats'] = top_stats_list[i]
+        # No real +/- data in this window - null out on/off rather than show a
+        # number computed from missing data (see has_plus_minus above)
+        if players_dict[i].get('pm_games_tracked', 0) == 0:
+            players_dict[i]['on_net_rtg'] = None
+            players_dict[i]['off_net_rtg'] = None
+            players_dict[i]['on_off_diff'] = None
+        # Distinct display/identity label so the same player can appear as multiple
+        # season-rows in one analysis (aggregate_by=player_season) without colliding -
+        # always set, even in plain player mode, so the frontend never has to special-case.
+        season_val = players_dict[i].get('season') if aggregate_by == 'player_season' else None
+        if season_val:
+            season_int = int(season_val)
+            players_dict[i]['player_label'] = f"{players_dict[i]['player']} {season_int - 1}-{str(season_int)[-2:]}"
+        else:
+            players_dict[i]['player_label'] = players_dict[i]['player']
 
     return {
         "players": players_dict,
@@ -1195,11 +1276,23 @@ async def ai_analyze(body: AIQuery):
         'usg_pct': 'mean', 'ts_pct': 'mean', 'ast_pct': 'mean', 'trb_pct': 'mean',
         'stl_pct': 'mean', 'blk_pct': 'mean', 'tov_pct': 'mean', 'darko_lite': 'mean',
         'all_stat': 'sum', 'missed_shots': 'sum', 'game_id': 'count',
-        'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean'
+        'wins': 'sum', 'win_pct': 'mean', 'impact_share': 'mean',
+        'off_court_plus_minus': 'sum', 'off_mp': 'sum',
+        'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
+        'pts_home': 'mean', 'pts_away': 'mean',
+        'pts_b2b': 'mean', 'pts_rest': 'mean',
+        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
     }
     agg_dict = {k: v for k, v in agg_rules.items() if k in df.columns}
     df_agg = df.groupby('player').agg(agg_dict).reset_index()
-    df_agg.rename(columns={'game_id': 'gp'}, inplace=True)
+    df_agg.rename(columns={'game_id': 'gp', 'has_plus_minus': 'pm_games_tracked'}, inplace=True)
+
+    # Scoring volatility: coefficient of variation (std / mean), not raw std dev, so a
+    # high-usage scorer's naturally larger point swings don't read as "more volatile"
+    # than a bench player who is actually far streakier relative to his own average.
+    pts_std = df.groupby('player')['pts'].std()
+    pts_mean_pg = df_agg['pts'] / df_agg['gp'].replace(0, 1)
+    df_agg['pts_cv'] = (df_agg['player'].map(pts_std).fillna(0) / pts_mean_pg.replace(0, 1)) * 100
 
     # Per-game and per-36-minute stats for all key counting stats including 3PM
     per_game_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'wins', 'fg3m', 'fg3a', 'fga', 'fg']
@@ -1225,6 +1318,21 @@ async def ai_analyze(body: AIQuery):
     df_agg['net_rtg'] = df_agg.get('ortg', 0) - df_agg.get('drtg', 0)
     floor_denom = df_agg['fga'] + df_agg['tov'] + 0.44 * df_agg['fta']
     df_agg['floor_pct'] = (df_agg['fg'] + df_agg['ft'] * 0.44) / floor_denom.replace(0, 1)
+
+    # On/Off Net Rating (per-48-minute team point differential with player on vs. off the
+    # floor). Only valid for games with real +/- data (pm_games_tracked > 0) - without that,
+    # both sides are null rather than a number computed from missing data.
+    has_pm_data = df_agg['pm_games_tracked'] > 0
+    on_net_rtg = (df_agg['on_court_plus_minus'] / df_agg['on_court_mp'].replace(0, 1)) * 48
+    off_net_rtg = (df_agg['off_court_plus_minus'] / df_agg['off_mp'].replace(0, 1)) * 48
+    df_agg['on_net_rtg'] = np.where(has_pm_data, on_net_rtg, np.nan)
+    df_agg['off_net_rtg'] = np.where(has_pm_data, off_net_rtg, np.nan)
+    df_agg['on_off_diff'] = df_agg['on_net_rtg'] - df_agg['off_net_rtg']
+
+    # Home/Away, Rest, and Opponent-Strength splits (all points-based)
+    df_agg['home_away_diff'] = df_agg['pts_home'] - df_agg['pts_away']
+    df_agg['b2b_dropoff'] = df_agg['pts_rest'] - df_agg['pts_b2b']
+    df_agg['opp_strength_diff'] = df_agg['pts_vs_weak_def'] - df_agg['pts_vs_strong_def']
 
     # Use LLM-supplied min_games, with smart defaults by analysis type
     min_games = plan.get('min_games', None)
@@ -1287,8 +1395,11 @@ async def ai_analyze(body: AIQuery):
     if analysis_type == 'ranking' and metrics:
         primary_metric = next((m for m in metrics if m in df_agg.columns), None)
         if primary_metric:
+            ranking_cols = ['player', 'gp'] + [m for m in metrics if m in df_agg.columns]
+            if 'pm_games_tracked' in df_agg.columns and 'pm_games_tracked' not in ranking_cols:
+                ranking_cols.append('pm_games_tracked')
             ranking_results = (
-                df_agg[['player', 'gp'] + [m for m in metrics if m in df_agg.columns]]
+                df_agg[ranking_cols]
                 .sort_values(primary_metric, ascending=False)
                 .head(25)
                 .replace([np.inf, -np.inf], np.nan)
@@ -1296,12 +1407,28 @@ async def ai_analyze(body: AIQuery):
                 .to_dict(orient='records')
             )
 
+    # No real +/- data in this window - null out on/off rather than show a number computed
+    # from missing data (see has_plus_minus above)
+    no_pm_players = set(df_agg.loc[df_agg.get('pm_games_tracked', 1) == 0, 'player']) if 'pm_games_tracked' in df_agg.columns else set()
+    players_data_list = df_agg.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient='records')
+    for rec in players_data_list:
+        if rec['player'] in no_pm_players:
+            rec['on_net_rtg'] = None
+            rec['off_net_rtg'] = None
+            rec['on_off_diff'] = None
+    if ranking_results:
+        for rec in ranking_results:
+            if rec['player'] in no_pm_players:
+                for k in ('on_net_rtg', 'off_net_rtg', 'on_off_diff'):
+                    if k in rec:
+                        rec[k] = None
+
     return {
         "status": "ok",
         "analysis_type": analysis_type,
         "plan": plan,
         "interpreted_context": interpret_result["interpreted_context"],
-        "players_data": df_agg.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient='records'),
+        "players_data": players_data_list,
         "ranking": ranking_results,
         "similarity": similarity_results,
         "date_range": {"start": start_date, "end": end_date},
@@ -1312,6 +1439,249 @@ async def ai_analyze(body: AIQuery):
             "minutes_threshold": round(minutes_threshold, 1),
         }
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# COLLEGE STATS FEATURE
+# ─────────────────────────────────────────────────────────────────────────────
+
+COLLEGE_STATS_LIST = [
+    # Per-game counting stats
+    "pts_pg", "trb_pg", "orb_pg", "drb_pg", "ast_pg",
+    "stl_pg", "blk_pg", "tov_pg", "mpg",
+    # Advanced / rate stats
+    "ortg", "drtg", "usg_pct", "efg_pct", "ts_pct",
+    "orb_pct", "drb_pct", "ast_pct", "tov_pct",
+    "blk_pct", "stl_pct", "ft_pct", "fg3_pct", "ft_rate",
+    "bpm", "obpm", "dbpm", "prpg",
+]
+
+COLLEGE_STAT_DEFINITIONS = {
+    # Counting / per-game
+    "pts_pg":  {"name": "Points",            "formula": "(FTM + 2×FG2M + 3×FG3M) / GP",          "description": "Points per game"},
+    "trb_pg":  {"name": "Rebounds",          "formula": "(ORB + DRB) / GP",                       "description": "Total rebounds per game"},
+    "orb_pg":  {"name": "Off Rebounds",      "formula": "ORB / GP",                               "description": "Offensive rebounds per game"},
+    "drb_pg":  {"name": "Def Rebounds",      "formula": "DRB / GP",                               "description": "Defensive rebounds per game"},
+    "ast_pg":  {"name": "Assists",           "formula": "AST / GP",                               "description": "Assists per game"},
+    "stl_pg":  {"name": "Steals",            "formula": "STL / GP",                               "description": "Steals per game"},
+    "blk_pg":  {"name": "Blocks",            "formula": "BLK / GP",                               "description": "Blocks per game"},
+    "tov_pg":  {"name": "Turnovers",         "formula": "Estimated from tov% / GP",               "description": "Turnovers per game (estimated from tov%)"},
+    "mpg":     {"name": "Minutes",           "formula": "min% × 40",                              "description": "Minutes per game"},
+    # Advanced / rate
+    "ortg":    {"name": "Off Rating",        "formula": "Points per 100 possessions used",        "description": "Individual offensive efficiency. 110+ is excellent in college"},
+    "drtg":    {"name": "Def Rating",        "formula": "Points allowed per 100 possessions",     "description": "Defensive efficiency. Lower is better"},
+    "usg_pct": {"name": "Usage %",           "formula": "% of team plays used while on floor",    "description": "How central this player is to the offense. 20% is average"},
+    "efg_pct": {"name": "eFG %",             "formula": "(FG + 0.5×3P) / FGA",                   "description": "FG% adjusted for 3-pointers being worth more"},
+    "ts_pct":  {"name": "TS %",              "formula": "PTS / (2 × (FGA + 0.44×FTA))",          "description": "Overall shooting efficiency including FTs"},
+    "orb_pct": {"name": "ORB %",             "formula": "ORB per available offensive rebound",    "description": "% of available offensive rebounds grabbed"},
+    "drb_pct": {"name": "DRB %",             "formula": "DRB per available defensive rebound",    "description": "% of available defensive rebounds grabbed"},
+    "ast_pct": {"name": "Assist %",          "formula": "% of teammate FGs assisted",             "description": "Playmaking volume while on the floor"},
+    "tov_pct": {"name": "TOV %",             "formula": "TOV per 100 plays",                      "description": "Ball security. Lower is better"},
+    "blk_pct": {"name": "Block %",           "formula": "% of opponent 2PT attempts blocked",     "description": "Shot-blocking rate"},
+    "stl_pct": {"name": "Steal %",           "formula": "% of opponent possessions stolen",       "description": "Active hands defensive stat"},
+    "ft_pct":  {"name": "FT %",              "formula": "FTM / FTA",                              "description": "Free throw shooting accuracy"},
+    "fg3_pct": {"name": "3P %",              "formula": "3PM / 3PA",                              "description": "3-point shooting accuracy"},
+    "ft_rate": {"name": "FT Rate",           "formula": "FTA / FGA",                              "description": "Ability to get to the line. Higher = more free throw attempts per shot"},
+    "bpm":     {"name": "BPM",               "formula": "OBPM + DBPM",                            "description": "Barttorvik Box Plus/Minus — points above avg per 100 poss. 0 = average college player"},
+    "obpm":    {"name": "Off BPM",           "formula": "Offensive component of BPM",             "description": "Offensive contribution above average per 100 possessions"},
+    "dbpm":    {"name": "Def BPM",           "formula": "Defensive component of BPM",             "description": "Defensive contribution above average per 100 possessions"},
+    "prpg":    {"name": "PRPG!",             "formula": "Barttorvik composite production rating",  "description": "Points Responsible Per Game — Barttorvik's composite player value metric"},
+}
+
+COLLEGE_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+
+_COLLEGE_CACHE: dict = {}
+
+
+def _load_college_players(season: int) -> pd.DataFrame:
+    if season in _COLLEGE_CACHE:
+        return _COLLEGE_CACHE[season]
+    path = os.path.join(COLLEGE_DATA_DIR, f"college_{season}_players.parquet")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail=f"No college data for season {season}")
+    df = pd.read_parquet(path)
+    _COLLEGE_CACHE[season] = df
+    return df
+
+
+def _load_college_comps(season: int) -> pd.DataFrame:
+    path = os.path.join(COLLEGE_DATA_DIR, f"college_{season}_comps.parquet")
+    if not os.path.exists(path):
+        return pd.DataFrame()
+    return pd.read_parquet(path)
+
+
+def _run_pca_pipeline(df: pd.DataFrame, feature_cols: list, id_col: str = "player") -> dict:
+    """Shared PCA core: StandardScaler → PCA(2) → KMeans → loadings → z-score tooltips.
+    Returns a dict matching the /api/analyze response shape."""
+    X = df[feature_cols].fillna(0).replace([np.inf, -np.inf], 0)
+    # Clip to ±10 std-devs per column to prevent overflow in PCA matmul
+    col_std = X.std().replace(0, 1)
+    X = X.clip(lower=-10 * col_std, upper=10 * col_std, axis=1)
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    pca = PCA(n_components=2)
+    X_pca = pca.fit_transform(X_scaled)
+
+    kmeans = KMeans(n_clusters=min(5, len(df)), random_state=42, n_init="auto")
+    df = df.copy()
+    df["cluster"] = kmeans.fit_predict(X_pca)
+    df["pca_x"] = X_pca[:, 0]
+    df["pca_y"] = X_pca[:, 1]
+
+    loadings = pca.components_.T * np.sqrt(pca.explained_variance_)
+    loadings_df = pd.DataFrame({"feature": feature_cols, "x": loadings[:, 0], "y": loadings[:, 1]})
+    loadings_df["distance_from_zero"] = np.sqrt(loadings_df["x"] ** 2 + loadings_df["y"] ** 2)
+
+    extreme = pd.concat([
+        loadings_df.nsmallest(5, "x"), loadings_df.nlargest(5, "x"),
+        loadings_df.nsmallest(5, "y"), loadings_df.nlargest(5, "y"),
+    ]).drop_duplicates().sort_values("distance_from_zero", ascending=False)
+    key_features = extreme["feature"].tolist()
+
+    loadings_list = sorted(
+        [{"feature": r["feature"], "x": float(r["x"]), "y": float(r["y"]), "magnitude": float(r["distance_from_zero"])}
+         for _, r in loadings_df.iterrows()],
+        key=lambda x: x["magnitude"], reverse=True
+    )
+
+    X_key = df[key_features].fillna(0).replace([np.inf, -np.inf], 0)
+    X_key_std = X_key.std().replace(0, 1)
+    X_key_z = (X_key - X_key.mean()) / X_key_std
+
+    top_stats_list = []
+    for idx_row in X_key_z.index:
+        p_stats = sorted(
+            [{"feature": col, "z_score": float(X_key_z.loc[idx_row, col]), "value": float(X_key.loc[idx_row, col])}
+             for col in key_features],
+            key=lambda s: abs(s["z_score"]), reverse=True
+        )
+        top_stats_list.append(p_stats[:8])
+
+    players_dict = df.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
+    for i in range(len(players_dict)):
+        players_dict[i]["top_impact_stats"] = top_stats_list[i]
+
+    return {
+        "players": players_dict,
+        "loadings": loadings_list,
+        "key_features": key_features,
+        "global_top_driver": loadings_list[0] if loadings_list else None,
+        "available_stats": [l["feature"] for l in loadings_list],
+        "all_numeric_stats": feature_cols,
+        "explained_variance": pca.explained_variance_ratio_.tolist(),
+    }
+
+
+@app.get("/api/college/seasons")
+async def college_seasons():
+    """List available college seasons based on committed parquet files."""
+    if not os.path.exists(COLLEGE_DATA_DIR):
+        return {"seasons": []}
+    seasons = []
+    for fname in sorted(os.listdir(COLLEGE_DATA_DIR)):
+        if fname.startswith("college_") and fname.endswith("_players.parquet"):
+            try:
+                year = int(fname.split("_")[1])
+                df = _load_college_players(year)
+                seasons.append({
+                    "season": year,
+                    "player_count": len(df),
+                    "anchor_count": int(df["is_anchor"].sum()) if "is_anchor" in df.columns else 0,
+                })
+            except Exception:
+                pass
+    return {"seasons": seasons}
+
+
+def _add_player_labels(players: list) -> None:
+    """Mutates each player dict in-place: adds player_label with season suffix."""
+    for p in players:
+        yr = p.get("season")
+        if yr and yr != 0:
+            suffix = f"'{str(int(yr))[2:]}"
+            p["player_label"] = f"{p['player']} {suffix}"
+        else:
+            p["player_label"] = p["player"]
+
+
+@app.get("/api/college/analyze")
+async def college_analyze(
+    season: str = "2026",
+    stats: Optional[str] = None,
+):
+    """PCA analysis over college player-seasons (anchors + their nearest-neighbor comps).
+    Pass season='all' to combine anchors from all available seasons in one PCA."""
+
+    if season == "all":
+        # Build on-the-fly from individually-cached season DFs so that any
+        # season whose parquet was refreshed after startup is always reflected.
+        frames = []
+        for fname in sorted(os.listdir(COLLEGE_DATA_DIR)):
+            if fname.startswith("college_") and fname.endswith("_players.parquet"):
+                try:
+                    yr = int(fname.split("_")[1])
+                    frames.append(_load_college_players(yr))
+                except Exception:
+                    pass
+        if not frames:
+            raise HTTPException(status_code=404, detail="No college data found")
+        df = pd.concat(frames, ignore_index=True).drop_duplicates(subset=["player", "season"])
+
+        if stats:
+            selected = [s.strip() for s in stats.split(",") if s.strip() in df.columns]
+        else:
+            selected = [s for s in COLLEGE_STATS_LIST if s in df.columns]
+
+        if not selected:
+            raise HTTPException(status_code=400, detail="No valid stats available for PCA")
+
+        df_clean = df.dropna(subset=selected, how="all").copy()
+        result = _run_pca_pipeline(df_clean, selected)
+        _add_player_labels(result["players"])
+        result["comp_edges"] = {}
+        result["season_count"] = int(df["season"].nunique())
+        result["stat_definitions"] = {k: v for k, v in COLLEGE_STAT_DEFINITIONS.items() if k in selected}
+        return result
+
+    # Single-season path
+    try:
+        season_int = int(season)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid season: {season}")
+
+    df = _load_college_players(season_int)
+
+    # Select PCA features present in the file
+    if stats:
+        selected = [s.strip() for s in stats.split(",") if s.strip() in df.columns]
+    else:
+        selected = [s for s in COLLEGE_STATS_LIST if s in df.columns]
+
+    if not selected:
+        raise HTTPException(status_code=400, detail="No valid stats available for PCA")
+
+    # Drop rows with all-NaN in selected features (shouldn't happen for anchors, may for old comps)
+    df_clean = df.dropna(subset=selected, how="all").copy()
+
+    result = _run_pca_pipeline(df_clean, selected)
+
+    # Load comp edges and attach as a lookup for frontend
+    comps_df = _load_college_comps(season_int)
+    comps_by_anchor: dict = {}
+    if not comps_df.empty:
+        for anchor_trid, grp in comps_df.groupby("anchor_trid"):
+            comps_by_anchor[int(anchor_trid)] = grp.sort_values("rank")[
+                ["rank", "neighbor_name", "neighbor_season", "neighbor_team", "similarity"]
+            ].to_dict(orient="records")
+
+    _add_player_labels(result["players"])
+    result["comp_edges"] = comps_by_anchor
+    result["stat_definitions"] = COLLEGE_STAT_DEFINITIONS
+    result["season"] = season_int
+
+    return result
 
 
 # Serve static files in production

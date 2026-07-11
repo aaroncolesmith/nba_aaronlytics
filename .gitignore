@@ -20,3 +20,9 @@ frontend/dist/
 
 # macOS
 .DS_Store
+
+# College data collector cache (raw JSON downloads)
+scripts/.cache/
+
+# Local checkout of the `data` branch used by scripts/collect_nba.py
+data_branch/

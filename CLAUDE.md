@@ -30,23 +30,65 @@ cd frontend && npm run build   # outputs to frontend/dist/
 ./deploy.sh   # requires gcloud CLI configured with a project
 ```
 
+### College data collection (run offline, outputs committed to backend/data/)
+```bash
+source venv/bin/activate
+python scripts/collect_college.py --season 2026
+# Options: --force (re-fetch raw JSON), --top-n N, --comps N
+```
+Outputs: `backend/data/college_2026_players.parquet` and `backend/data/college_2026_comps.parquet`.
+Raw JSON downloads are cached in `scripts/.cache/` (git-ignored). To add a new season, run the
+command with `--season <year>` and commit the new parquet files.
+
+### NBA game/box-score collection (runs daily via GitHub Actions; can also be run manually)
+```bash
+source venv/bin/activate
+python scripts/collect_nba.py --data-dir data_branch
+```
+Scrapes basketball-reference.com and writes `nba_games.parquet` / `nba_box_scores.parquet` to
+`--data-dir`, adding new games incrementally and recomputing the per-game derived stat columns
+(DARKO Lite, on/off net rating, home/away & rest & opponent-strength splits, impact share, etc.)
+over the full dataset. See "Data pipeline" below for where these files live and how the app
+consumes them. `.github/workflows/collect_nba.yml` runs this daily and pushes the result to the
+`data` branch — see that workflow's comments for the squash-commit mechanics.
+
 ## Architecture
 
 ### Overview
 Full-stack NBA analytics platform. The React SPA is served by Vite in development; in production the FastAPI backend serves the pre-built `frontend/dist/` directory as static files on the same port.
 
 ### Data pipeline
-- Source: Two remote Parquet files on GitHub (`nba_games.parquet`, `nba_box_scores.parquet`) fetched via `httpx`.
+- Source: Two Parquet files (`nba_games.parquet`, `nba_box_scores.parquet`) fetched via `httpx`
+  from this repo's own `data` branch (raw.githubusercontent.com), not a remote/third-party repo.
+  That branch holds nothing else — it's a dedicated, orphaned branch that gets force-pushed as a
+  single fresh commit on every update (see `.github/workflows/collect_nba.yml`), so it never
+  accumulates git history; `main`'s own commit history is unaffected.
+- The files themselves are produced by `scripts/collect_nba.py` (scrapes basketball-reference.com;
+  see "NBA game/box-score collection" above), which bakes in all per-game derived stats (DARKO
+  Lite, stocks, net rating, on/off net rating components, home/away & rest & opponent-strength
+  splits, impact share, etc.) additively, alongside the original BBRef-native columns — nothing is
+  renamed, mutated, or filtered, since other tools consume these same files directly.
 - Disk cache: Files are cached in the OS temp directory (`/tmp/nba_cache/`) and refreshed every 12 hours.
-- In-memory cache: `_BOX_SCORES_CACHE` holds the processed DataFrame and refreshes every 6 hours. The processing step (joins, derived stats, impact share, etc.) is expensive (~seconds).
-- All computed stats (DARKO Lite, stocks, net rating, impact share, etc.) are derived during load in `load_box_scores_df()`.
+- In-memory cache: `_BOX_SCORES_CACHE` holds the processed DataFrame and refreshes every 6 hours.
+  `load_box_scores_df()` now just downloads, filters to `mp > 0`, renames a few BBRef column
+  variants, and applies `TEAM_MAPPING` — the derived-stat computation itself lives in
+  `collect_nba.py`, not here.
+- `/api/analyze`, `/api/compare`, etc. still do their own request-time *aggregation* over these
+  per-game columns (summing/averaging across whatever games/date-range was requested) — only the
+  per-game precomputation moved out of the request path.
 
 ### Backend (`backend/main.py`)
-FastAPI application with four groups of endpoints:
+FastAPI application with five groups of endpoints:
 - **`/api/games`** — game listing by date.
 - **`/api/analyze`** — aggregates box score data for a single game or date range, runs PCA + KMeans clustering, returns player coordinates and PCA loadings.
 - **`/api/compare`** — compares a player's first N games against all historical players using PCA distance.
+- **`/api/college/*`** — College stats: `/college/seasons` lists available seasons; `/college/analyze?season=2026` loads the committed parquet files and runs the same PCA pipeline over college anchors + their nearest-neighbor comps. Response shape is identical to `/api/analyze` so the frontend reuses `<AnalysisResults/>` unchanged.
 - **`/api/ai/*`** — AI assistant pipeline: `/ai/interpret` → plan, `/ai/analyze` → full pipeline, `/ai/insights` → narrative generation.
+
+#### College data schema (`backend/data/`)
+- `college_<year>_players.parquet` — one row per player-season; anchors flagged `is_anchor=True`; includes `player_class`, `position_label`, `season`, all rate/advanced stats.
+- `college_<year>_comps.parquet` — anchor→comp edge table: `anchor_trid`, `neighbor_name`, `neighbor_season`, `rank` (1–10), `similarity` (0–100).
+- Stats source: `barttorvik.com/getadvstats.php` (JSON, no auth required with browser UA). Comps are computed in-house via nearest-neighbor in standardized stat space (Barttorvik's comps page is JS-gated).
 
 ### AI module (`backend/ai/`)
 - `client.py`: `AIClient` supports three backends — **Ollama** (local, OpenAI-compatible), **Gemini** (Google), **NVIDIA NIM** (OpenAI-compatible cloud).
@@ -55,7 +97,7 @@ FastAPI application with four groups of endpoints:
 - `query_log.py`: Writes per-query timing and ratings to `backend/query_log.jsonl` for model benchmarking.
 
 ### Frontend (`frontend/src/`)
-Single `App.jsx` (~1700 lines) containing all views and a shared `AnalysisResults` component. Views are controlled by the `view` state: `game`, `custom`, `compare`, `ask`, `perf`.
+Single `App.jsx` (~1800 lines) containing all views and a shared `AnalysisResults` component. Views are controlled by the `view` state: `game`, `custom`, `compare`, `ask`, `perf`, `college`.
 
 **URL state sync**: The entire analysis state (view, dates, selected stats, aggregation mode, selected players, etc.) is serialized into URL query params on every state change, enabling shareable deep links.
 
