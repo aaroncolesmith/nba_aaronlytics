@@ -43,13 +43,18 @@ command with `--season <year>` and commit the new parquet files.
 ### NBA game/box-score collection (runs daily via GitHub Actions; can also be run manually)
 ```bash
 source venv/bin/activate
-python scripts/collect_nba.py --data-dir data_branch
+python scripts/collect_nba.py --data-dir data_branch            # default: --source bbref
+python scripts/collect_nba.py --source scrape --data-dir data_branch   # legacy direct scrape
 ```
-Scrapes basketball-reference.com and writes `nba_games.parquet` / `nba_box_scores.parquet` to
-`--data-dir`, adding new games incrementally and recomputing the per-game derived stat columns
-(DARKO Lite, on/off net rating, home/away & rest & opponent-strength splits, impact share, etc.)
-over the full dataset. See "Data pipeline" below for where these files live and how the app
-consumes them. `.github/workflows/collect_nba.yml` runs this daily and pushes the result to the
+By default (`--source bbref`) this downloads the raw BBRef-native `nba_games.parquet` /
+`nba_box_scores.parquet` from the `aaroncolesmith/bbref` repo (which does the actual
+basketball-reference scraping daily and also feeds other tools), computes the per-game derived
+stat columns (DARKO Lite, on/off net rating, home/away & rest & opponent-strength splits, impact
+share, Win Shares, etc.) over the full dataset, and writes both files to `--data-dir`.
+`--source scrape` keeps the older in-house scraper (incremental, per `--season`) as a fallback.
+See "Data pipeline" below for where these files live and how the app consumes them.
+`.github/workflows/collect_nba.yml` runs this daily (03:00 UTC, after bbref's job lands) and pushes
+the result to the
 `data` branch — see that workflow's comments for the squash-commit mechanics.
 
 ## Architecture
@@ -63,7 +68,7 @@ Full-stack NBA analytics platform. The React SPA is served by Vite in developmen
   That branch holds nothing else — it's a dedicated, orphaned branch that gets force-pushed as a
   single fresh commit on every update (see `.github/workflows/collect_nba.yml`), so it never
   accumulates git history; `main`'s own commit history is unaffected.
-- The files themselves are produced by `scripts/collect_nba.py` (scrapes basketball-reference.com;
+- The files themselves are produced by `scripts/collect_nba.py` (raw data from the bbref repo;
   see "NBA game/box-score collection" above), which bakes in all per-game derived stats (DARKO
   Lite, stocks, net rating, on/off net rating components, home/away & rest & opponent-strength
   splits, impact share, etc.) additively, alongside the original BBRef-native columns — nothing is

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """
-collect_nba.py  —  Scrape NBA game/box-score data from basketball-reference.com and
-maintain the two canonical parquet files (nba_games.parquet, nba_box_scores.parquet)
-that the app and other tools consume.
+collect_nba.py  —  Build the two canonical parquet files (nba_games.parquet,
+nba_box_scores.parquet) that the app and other tools consume.
+
+Default (--source bbref): download the raw BBRef-native files from the bbref repo, which
+already scrapes basketball-reference daily, and add the derived-stat columns. Legacy
+(--source scrape): scrape basketball-reference.com directly, as below.
 
 Ported from the standalone `bbref` repo (github.com/aaroncolesmith/bbref). Scraping
 logic (get_season / get_box_score / proxy handling) is preserved as-is. What's new
@@ -19,7 +22,7 @@ here would silently break them.
 
 Usage:
     python scripts/collect_nba.py --data-dir /path/to/data-branch-checkout
-    python scripts/collect_nba.py --data-dir ./data_branch --season 2026
+    python scripts/collect_nba.py --source scrape --data-dir ./data_branch --season 2026
 
 Outputs (written to --data-dir):
     nba_games.parquet
@@ -31,7 +34,7 @@ import ast
 import random
 import time
 from datetime import date, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +51,9 @@ DEFAULT_DATA_DIR = REPO_ROOT / "data_branch"
 
 GAMES_FILENAME = "nba_games.parquet"
 BOX_SCORES_FILENAME = "nba_box_scores.parquet"
+
+# Raw (BBRef-native) data source for --source bbref (the default).
+BBREF_RAW_BASE = "https://github.com/aaroncolesmith/bbref/raw/refs/heads/main/data"
 
 # Raw numeric columns as scraped from basketball-reference box scores.
 NUM_COLS = [
@@ -149,7 +155,11 @@ def get_season(season: int) -> pd.DataFrame:
         "home_score": home_score,
         "season": season,
     })
-    d2["date"] = pd.to_datetime(d2["game_id"].str[:8])
+    if d2.empty:
+        # No played games yet (e.g. early October, before the season tips off): an empty
+        # game_id list becomes a float64 column and .str below would raise.
+        return d2.assign(date=pd.Series(dtype="datetime64[ns]"), game_type=pd.Series(dtype="object"))
+    d2["date"] = pd.to_datetime(d2["game_id"].astype(str).str[:8])
     d2.loc[d2.date >= playoff_date, "game_type"] = "Playoffs"
     d2.loc[d2.date < playoff_date, "game_type"] = "Regular Season"
 
@@ -256,14 +266,114 @@ def fetch_missing_box_scores(games_df: pd.DataFrame, box_df: pd.DataFrame) -> pd
 # with the same-named existing columns and pandas would silently suffix them
 # (e.g. is_b2b -> is_b2b_x/is_b2b_y) instead of overwriting, breaking every column
 # reference downstream.
+#
+# "gmsc" is the one deliberate exception to "never drops a BBRef-native column" above:
+# unlike pts/ast/etc. it's already a BBRef-computed derived stat, not a raw measurement,
+# and older box scores are frequently missing it entirely even though every input the
+# Hollinger formula needs is present. Recomputing it ourselves here (and stripping
+# whatever BBRef/a prior run supplied first) gives 100% coverage and one consistent
+# formula across the whole dataset instead of a patchwork of BBRef's value where present
+# and nothing where it isn't.
 DERIVED_COLUMNS = [
     "has_plus_minus", "missed_shots", "all_stat", "darko_lite", "ast_to_tov",
     "stocks", "net_rtg", "pts_per_shot", "ft_rate", "fg3a_rate", "floor_pct",
     "wins", "win_pct", "on_court_mp", "on_court_plus_minus", "off_mp",
     "off_court_plus_minus", "is_home", "pts_home", "pts_away", "is_b2b",
     "pts_b2b", "pts_rest", "opponent", "is_strong_def", "pts_vs_strong_def",
-    "pts_vs_weak_def", "impact_share",
+    "pts_vs_weak_def", "impact_share", "gmsc",
+    "off_win_shares", "def_win_shares", "win_shares",
 ]
+
+
+def compute_season_context(box_df: pd.DataFrame, games_df: pd.DataFrame):
+    """Team-season and league-season aggregates needed for Win Shares (pace, offensive/
+    defensive rating, rebound rate, league points-per-possession). Win Shares — unlike
+    every other stat in this file — isn't a pure function of one game's own box score; it
+    needs season-level team/league context too. Built once per collector run from the same
+    box scores/schedule already being collected here, so no new scrape targets are needed.
+
+    Returns (team_season_df indexed by [season, team], league_season_df indexed by [season]).
+    """
+    def num(frame, col):
+        return pd.to_numeric(frame[col], errors="coerce").fillna(0) if col in frame.columns else pd.Series(0, index=frame.index)
+
+    d = box_df.copy()
+    for raw, tmp in [("fga", "_fga"), ("fg", "_fg"), ("fta", "_fta"), ("ft", "_ft"),
+                      ("orb", "_orb"), ("drb", "_drb"), ("tov", "_tov"), ("pts", "_pts"),
+                      ("mp", "_mp"), ("blk", "_blk")]:
+        d[tmp] = num(d, raw)
+
+    # Minutes aren't recorded per-player in bbref's box scores for most of the 1950s-60s
+    # (mp is NaN for the large majority of rows in those seasons). num()'s fillna(0) makes
+    # mp_season for those team-seasons collapse to near-zero, which later blows up
+    # def_win_shares' mp_numeric/mp_season ratio into wild outliers. Track completeness here
+    # so add_derived_stats can suppress DWS for team-seasons where mp data isn't usable.
+    d["_mp_present"] = d["mp"].notna().astype(int) if "mp" in d.columns else 0
+    d["_row"] = 1
+
+    # Per-game team totals (own box score, summed across the players who played)
+    tmp_cols = ["_fga", "_fg", "_fta", "_ft", "_orb", "_drb", "_tov", "_pts", "_mp", "_blk",
+                "_mp_present", "_row"]
+    team_game = d.groupby(["game_id", "team"])[tmp_cols].sum().reset_index()
+
+    g = games_df.drop_duplicates(subset=["game_id"], keep="last").copy()
+    team_game = team_game.merge(
+        g[["game_id", "season", "home_team", "visitor_team"]], on="game_id", how="left"
+    )
+    team_game["opponent"] = np.where(
+        team_game["team"] == team_game["home_team"], team_game["visitor_team"], team_game["home_team"]
+    )
+    team_game = team_game.drop(columns=["home_team", "visitor_team"])
+
+    # Opponent's own per-game totals, joined back onto each team-game row (needed for the
+    # pace/possession estimate and defensive-rebound-rate below)
+    opp_game = team_game[["game_id", "team", "_fga", "_fg", "_fta", "_tov", "_orb", "_drb", "_pts"]].rename(
+        columns={"team": "opponent", "_fga": "opp_fga", "_fg": "opp_fg", "_fta": "opp_fta",
+                 "_tov": "opp_tov", "_orb": "opp_orb", "_drb": "opp_drb", "_pts": "opp_pts"}
+    )
+    team_game = team_game.merge(opp_game, on=["game_id", "opponent"], how="left")
+
+    # Standard pace/possession estimate (average of each side's own estimate)
+    def poss_estimate(fga, fta, orb, opp_drb, fg, tov):
+        return fga + 0.4 * fta - 1.07 * (orb / (orb + opp_drb).replace(0, 1)) * (fga - fg) + tov
+
+    team_game["poss"] = 0.5 * (
+        poss_estimate(team_game["_fga"], team_game["_fta"], team_game["_orb"], team_game["opp_drb"], team_game["_fg"], team_game["_tov"]) +
+        poss_estimate(team_game["opp_fga"], team_game["opp_fta"], team_game["opp_orb"], team_game["_drb"], team_game["opp_fg"], team_game["opp_tov"])
+    )
+
+    # Sum per-game team totals up to team-season
+    season_sum_cols = ["_fga", "_fg", "_fta", "_ft", "_orb", "_drb", "_tov", "_pts", "_mp",
+                        "_blk", "opp_fga", "opp_fg", "opp_orb", "opp_pts", "opp_tov", "poss",
+                        "_mp_present", "_row"]
+    team_season_df = team_game.groupby(["season", "team"])[season_sum_cols].sum().reset_index()
+    team_season_df = team_season_df.rename(columns={c: c.lstrip("_") + "_season" for c in season_sum_cols})
+
+    team_season_df["team_pace"] = 48 * team_season_df["poss_season"] / (team_season_df["mp_season"] / 5).replace(0, 1)
+    team_season_df["team_ortg"] = 100 * team_season_df["pts_season"] / team_season_df["poss_season"].replace(0, 1)
+    team_season_df["team_drtg"] = 100 * team_season_df["opp_pts_season"] / team_season_df["poss_season"].replace(0, 1)
+    team_season_df["team_drb_pct"] = team_season_df["drb_season"] / (team_season_df["drb_season"] + team_season_df["opp_orb_season"]).replace(0, 1)
+    team_season_df["team_def_fg_pct"] = team_season_df["opp_fg_season"] / team_season_df["opp_fga_season"].replace(0, 1)
+    # At least 80% of this team-season's box-score rows need real minutes for mp_season to
+    # be a trustworthy denominator (see comment above on _mp_present).
+    team_season_df["mp_reliable"] = (team_season_df["mp_present_season"] / team_season_df["row_season"].replace(0, 1)) >= 0.8
+
+    # League-season: pool every team-game row for that season (not team_season_df, which is
+    # already collapsed to one row per team — counting *that* would undercount team-games by
+    # ~80x, one per team instead of one per team per game, wrecking league_ppg's scale).
+    # Each game contributes two team-game rows (one per side), which is exactly the right
+    # weighting for a league average — every team-game participation counts once.
+    league_season_df = team_game.groupby("season").agg(
+        league_pts=("_pts", "sum"),
+        league_poss=("poss", "sum"),
+        league_mp=("_mp", "sum"),
+        team_games=("game_id", "count"),
+    ).reset_index()
+    league_season_df["league_ppp"] = league_season_df["league_pts"] / league_season_df["league_poss"].replace(0, 1)
+    league_season_df["league_ppg"] = league_season_df["league_pts"] / league_season_df["team_games"].replace(0, 1)
+    league_season_df["league_pace"] = 48 * league_season_df["league_poss"] / (league_season_df["league_mp"] / 5).replace(0, 1)
+
+    return team_season_df, league_season_df
 
 
 def add_derived_stats(box_df: pd.DataFrame, games_df: pd.DataFrame) -> pd.DataFrame:
@@ -284,7 +394,8 @@ def add_derived_stats(box_df: pd.DataFrame, games_df: pd.DataFrame) -> pd.DataFr
         num("pts"), num("fga"), num("fg"), num("fta"), num("ft"), num("tov"),
         num("ast"), num("trb"), num("stl"), num("blk"),
     )
-    fg3a = num("3pa")
+    orb, drb, pf = num("orb"), num("drb"), num("pf")
+    fg3a, fg3m = num("3pa"), num("3p")
     bpm, ortg, drtg, usg_pct, ts_pct, ast_pct, trb_pct, stl_pct, blk_pct, tov_pct = (
         num("bpm"), num("ortg"), num("drtg"), num("usg_pct"), num("ts_pct"),
         num("ast_pct"), num("trb_pct"), num("stl_pct"), num("blk_pct"), num("tov_pct"),
@@ -301,6 +412,12 @@ def add_derived_stats(box_df: pd.DataFrame, games_df: pd.DataFrame) -> pd.DataFr
 
     df["missed_shots"] = (fga - fg) + (fta - ft)
     df["all_stat"] = pts + trb + ast
+    # Game Score (Hollinger). See DERIVED_COLUMNS comment above for why this is always
+    # recomputed here rather than trusting BBRef's own (frequently missing) gmsc column.
+    df["gmsc"] = (
+        pts + 0.4 * fg - 0.7 * fga - 0.4 * (fta - ft) + 0.7 * orb + 0.3 * drb +
+        stl + 0.7 * ast + 0.7 * blk - 0.4 * pf - tov
+    )
     df["darko_lite"] = (
         0.25 * bpm + 0.20 * (ortg - drtg) + 0.15 * usg_pct + 0.15 * ts_pct +
         0.10 * ast_pct + 0.10 * trb_pct + 0.05 * stl_pct + 0.05 * blk_pct - 0.05 * tov_pct
@@ -389,11 +506,98 @@ def add_derived_stats(box_df: pd.DataFrame, games_df: pd.DataFrame) -> pd.DataFr
     denominator = team_sums["_pts"] + team_sums["_trb"] + team_sums["_ast"] + team_sums["_stl"] + team_sums["_blk"]
     df["impact_share"] = numerator / denominator.replace(0, 1)
 
+    # --- Win Shares (OWS/DWS/WS), per game-row --------------------------------------
+    # See scripts/collect_nba.py plan / DERIVED_COLUMNS comment: unlike everything above,
+    # Win Shares needs team-season and league-season context (pace, ratings, rebound rate),
+    # not just this game's own box score. This computes a per-game OWS/DWS contribution
+    # (using this game's box stats + that season's team/league context) rather than a true
+    # season-total, so that summing a player's rows over any date range - exactly like every
+    # other summed stat in this app - gives that range's Win Shares. Formula reconstructed
+    # from the public Dean Oliver / Justin Kubatko methodology (basketball-reference.com
+    # blocks automated fetches, so this wasn't verified against the source page directly -
+    # validate against a season of known real win-share totals before trusting this).
+    team_season_df, league_season_df = compute_season_context(box_df, games_df)
+    df = df.merge(team_season_df, on=["season", "team"], how="left")
+    df = df.merge(league_season_df[["season", "league_ppp", "league_ppg"]], on="season", how="left")
+
+    # This game's own team totals (distinct from the team-SEASON totals just merged in)
+    df["_fga"], df["_ft"] = fga, ft
+    team_game_sums = df.groupby(["game_id", "team"])[["_fga", "_ft"]].transform("sum")
+    team_fga, team_ft = team_game_sums["_fga"], team_game_sums["_ft"]
+    team_pts_game = df.groupby(["game_id", "team"])["_pts"].transform("sum")
+
+    # Full FG credit, undiscounted. An earlier version of this applied a "Qast"
+    # assisted-shot discount here (crediting less of a made shot's value to the scorer
+    # when a teammate's assist, rather than individual shot creation, set it up) — but
+    # validated against bbref's own already-scraped `ortg` column (ORTG = 100*PProd/Poss
+    # is bbref's own definition, so it backs out their real Points Produced for these
+    # exact games with no scraping needed), that discount was the dominant source of
+    # error: it pulled the mean PProd ratio (ours / bbref's real value) down to 0.78,
+    # worst for exactly the highest-usage stars (0.5-0.65 for 50+ point games). Dropping
+    # it brought the mean ratio to 0.92, distribution centered much closer to 1.0.
+    pprod_fg = 2 * (fg + 0.5 * fg3m)
+    pprod_ast = 0.5 * np.where(
+        (team_fga - fga) == 0, 0,
+        ((team_pts_game - team_ft) - (pts - ft)) / (2 * (team_fga - fga))
+    ) * ast
+    pprod_orb = orb * (df["pts_season"] / df["poss_season"].replace(0, 1))
+    # Made free throws credited directly - PProd_FG only covers field goals and
+    # PProd_AST explicitly excludes FT from its redistribution, so without this term
+    # free-throw points were being dropped from Points Produced entirely. This was the
+    # single biggest remaining error: adding it moved the mean PProd-vs-bbref-ORTG ratio
+    # from 0.92 to 1.04 (validated the same way as the Qast fix above).
+    pprod_ft = ft
+    pprod = pprod_fg + pprod_ast + pprod_orb + pprod_ft
+
+    possessions_used = fga + 0.44 * fta + tov  # same estimate used for floor_pct above
+    marginal_offense = pprod - 0.92 * df["league_ppp"] * possessions_used
+    df["off_win_shares"] = marginal_offense / (0.32 * df["league_ppg"]).replace(0, 1)
+
+    # Defensive Win Shares
+    fmwt = (df["opp_fga_season"] * df["team_def_fg_pct"]) / (
+        df["opp_fga_season"] * df["team_def_fg_pct"] + df["opp_tov_season"]
+    ).replace(0, 1)
+    stops1 = stl + blk * fmwt + drb * (1 - fmwt)
+    stops2 = (
+        (df["opp_fga_season"] - df["opp_fg_season"] - df["blk_season"]) / df["mp_season"].replace(0, 1)
+        * mp_numeric * df["team_drb_pct"] * (1 - fmwt)
+    )
+    stops = stops1 + stops2
+    stop_pct_raw = np.where(mp_numeric == 0, 0, (stops * df["mp_season"]) / (df["poss_season"] * mp_numeric).replace(0, 1))
+    # Empirical calibration: algebraically solving "what Stop% would reproduce bbref's own
+    # (already-scraped) drtg column exactly" for the 2023-24 season and regressing that
+    # against stop_pct_raw gives this fit (R^2=0.27 - real signal, not a full recovery of
+    # bbref's exact Stop% definition, which is evidently a different, wider-spread quantity
+    # than the bounded 0-1 "fraction of team stops" computed above). Flagged as the
+    # remaining weak point in this formula - see Win Shares plan/PR notes.
+    stop_pct = -0.6507 + 2.3743 * stop_pct_raw
+    ind_drtg = df["team_drtg"] + 0.2 * (100 * df["league_ppp"] * (1 - stop_pct) - df["team_drtg"])
+
+    def_poss_share = (mp_numeric / df["mp_season"].replace(0, 1)) * df["poss_season"]
+    points_allowed = (ind_drtg / 100) * def_poss_share
+    marginal_defense = def_poss_share * 1.08 * df["league_ppp"] - points_allowed
+    def_win_shares_raw = marginal_defense / (0.32 * df["league_ppg"]).replace(0, 1)
+    # Suppress DWS for team-seasons where mp_season isn't a trustworthy denominator (mostly
+    # 1950s-60s box scores missing minutes) - otherwise mp_numeric/mp_season blows up into
+    # wild per-game outliers (seen up to +/-190 in backtesting) instead of a plausible
+    # per-game magnitude. OWS doesn't depend on minutes, so it's unaffected.
+    df["def_win_shares"] = np.where(df["mp_reliable"].fillna(False), def_win_shares_raw, 0.0)
+
+    # Belt-and-suspenders clamp: no single game should be worth more than a couple of wins
+    # by either formula. Guards against any other data-quality gap across 75+ seasons of
+    # historical box scores corrupting career/season sums via a "sum" aggregation.
+    df["off_win_shares"] = df["off_win_shares"].clip(-1.5, 1.5)
+    df["def_win_shares"] = df["def_win_shares"].clip(-1.5, 1.5)
+    df["win_shares"] = df["off_win_shares"] + df["def_win_shares"]
+
     # Drop merge/temp helper columns that duplicate games_df fields (keep raw
     # box-score columns exactly as scraped; consumers can still join games_df for these).
+    season_context_cols = [c for c in team_season_df.columns if c not in ("season", "team")]
     df = df.drop(columns=["winner", "home_team", "home_score", "visitor_team",
                            "visitor_score", "season", "team_game_margin",
-                           "_pts", "_trb", "_ast", "_stl", "_blk"])
+                           "_pts", "_trb", "_ast", "_stl", "_blk",
+                           "_fga", "_ft",
+                           "league_ppp", "league_ppg"] + season_context_cols)
 
     return df
 
@@ -405,6 +609,22 @@ def load_existing(data_dir: Path):
     games_df = pd.read_parquet(games_path) if games_path.exists() else pd.DataFrame()
     box_df = pd.read_parquet(box_path) if box_path.exists() else pd.DataFrame()
     return games_df, box_df
+
+
+def load_from_bbref():
+    """Download the raw games/box-score parquet files from the bbref repo, which already
+    scrapes basketball-reference daily (and feeds other tools too). Using it as the raw
+    source means this repo no longer runs a second, duplicate scraper — we only add the
+    derived-stat columns on top. bbref's files carry the same BBRef-native schema this
+    script's scraper produces (plus a `player_id` column, kept as-is)."""
+    frames = []
+    for filename in (GAMES_FILENAME, BOX_SCORES_FILENAME):
+        url = f"{BBREF_RAW_BASE}/{filename}"
+        print(f"  Downloading {url}")
+        r = requests.get(url, timeout=300)
+        r.raise_for_status()
+        frames.append(pd.read_parquet(BytesIO(r.content)))
+    return frames[0], frames[1]
 
 
 def write_outputs(data_dir: Path, games_df: pd.DataFrame, box_df: pd.DataFrame):
@@ -421,14 +641,30 @@ def write_outputs(data_dir: Path, games_df: pd.DataFrame, box_df: pd.DataFrame):
 
 # ── Main ───────────────────────────────────────────────────────────────────────
 def main():
-    parser = argparse.ArgumentParser(description="Scrape NBA game/box-score data from basketball-reference.com")
+    parser = argparse.ArgumentParser(description="Build NBA game/box-score parquet files with derived stats")
     parser.add_argument("--data-dir", type=str, default=str(DEFAULT_DATA_DIR),
                          help="Directory containing (or to write) nba_games.parquet / nba_box_scores.parquet")
-    parser.add_argument("--season", type=int, default=current_season(), help="Season year to scrape (e.g. 2026)")
+    parser.add_argument("--source", choices=["bbref", "scrape"], default="bbref",
+                         help="bbref (default): pull raw data from the bbref repo and add derived stats. "
+                              "scrape: legacy mode, scrape basketball-reference.com directly.")
+    parser.add_argument("--season", type=int, default=current_season(),
+                         help="Season year to scrape (e.g. 2026); --source scrape only")
     args = parser.parse_args()
     data_dir = Path(args.data_dir)
 
-    print(f"\n=== NBA Data Collector: season={args.season} data_dir={data_dir} ===\n")
+    if args.source == "bbref":
+        print(f"\n=== NBA Data Collector: source=bbref data_dir={data_dir} ===\n")
+        print("[1/2] Downloading raw data from bbref...")
+        games_df, box_df = load_from_bbref()
+        box_df[NUM_COLS] = box_df[NUM_COLS].apply(pd.to_numeric, errors="coerce")
+        print(f"  Games: {len(games_df)} (latest {games_df['date'].max()}), box score rows: {len(box_df)}")
+        print("\n[2/2] Computing derived stat columns...")
+        box_df = add_derived_stats(box_df, games_df)
+        write_outputs(data_dir, games_df, box_df)
+        print("\nDone.")
+        return
+
+    print(f"\n=== NBA Data Collector: source=scrape season={args.season} data_dir={data_dir} ===\n")
 
     print("[1/4] Loading existing data...")
     games_df, box_df = load_existing(data_dir)

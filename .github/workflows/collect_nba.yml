@@ -1,13 +1,14 @@
 name: collect nba data
 
-# Requires the `data` branch to already exist (seeded once via the one-time backfill —
-# see scripts/collect_nba.py docstring). This job scrapes the latest games/box scores,
-# then force-pushes a single fresh commit to `data` so that branch's git history never
+# Requires the `data` branch to already exist. This job pulls the raw games/box-score
+# parquet files from the aaroncolesmith/bbref repo (which does the actual
+# basketball-reference scraping daily), adds the derived-stat columns, then force-pushes
+# a single fresh commit to `data` so that branch's git history never
 # accumulates (it only ever needs to hold today's snapshot).
 
 on:
   schedule:
-    - cron: '0 13 * * *' # 6am PT
+    - cron: '0 3 * * *' # 7-8pm PT; bbref's daily job usually lands between 20:00 and 01:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -38,14 +39,20 @@ jobs:
       - name: Install dependencies
         run: pip install -r backend/requirements.txt
 
-      - name: Run collector
-        run: python scripts/collect_nba.py --data-dir data_branch
+      - name: Build data from bbref + derived stats
+        run: python scripts/collect_nba.py --source bbref --data-dir data_branch
 
       - name: Squash-commit and push to data branch
         working-directory: data_branch
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+          # Keepalive: GitHub disables scheduled workflows after 60 days without repo
+          # activity, which happens every offseason when the data doesn't change (this is
+          # what silently stopped updates in Oct 2026). Touch a file monthly to force a push.
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt $((30 * 86400)) ]; then
+            date -u +%Y-%m-%dT%H:%M:%SZ > .keepalive
+          fi
           git add -A
           if git diff --cached --quiet; then
             echo "No data changes, skipping commit."
