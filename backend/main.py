@@ -173,12 +173,12 @@ async def download_file(url: str, filename: str):
 
 # Global Team Name Mapping
 TEAM_MAPPING = {
-    'ATL': 'Hawks', 'BOS': 'Celtics', 'BKN': 'Nets', 'CHA': 'Hornets', 'CHO': 'Hornets',
+    'ATL': 'Hawks', 'BOS': 'Celtics', 'BKN': 'Nets', 'BRK': 'Nets', 'CHA': 'Hornets', 'CHO': 'Hornets',
     'CHI': 'Bulls', 'CLE': 'Cavaliers', 'DAL': 'Mavericks', 'DEN': 'Nuggets',
     'DET': 'Pistons', 'GSW': 'Warriors', 'HOU': 'Rockets', 'IND': 'Pacers',
     'LAC': 'Clippers', 'LAL': 'Lakers', 'MEM': 'Grizzlies', 'MIA': 'Heat',
     'MIL': 'Bucks', 'MIN': 'Timberwolves', 'NOP': 'Pelicans', 'NYK': 'Knicks',
-    'OKC': 'Thunder', 'ORL': 'Magic', 'PHI': '76ers', 'PHX': 'Suns',
+    'OKC': 'Thunder', 'ORL': 'Magic', 'PHI': '76ers', 'PHX': 'Suns', 'PHO': 'Suns',
     'POR': 'Trail Blazers', 'SAC': 'Kings', 'SAS': 'Spurs', 'TOR': 'Raptors',
     'UTA': 'Jazz', 'WAS': 'Wizards'
 }
