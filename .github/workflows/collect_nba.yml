@@ -8,7 +8,10 @@ name: collect nba data
 
 on:
   schedule:
-    - cron: '0 3 * * *' # 7-8pm PT; bbref's daily job usually lands between 20:00 and 01:00 UTC
+    # 7-8pm PT; bbref's daily job usually lands between 20:00 and 01:00 UTC.
+    # Note: GitHub only registers this cron when this file is pushed to main while the
+    # workflow is enabled. After re-enabling a disabled workflow, push a change here too.
+    - cron: '0 3 * * *'
   workflow_dispatch:
 
 permissions:
