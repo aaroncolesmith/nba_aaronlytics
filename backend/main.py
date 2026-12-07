@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.cluster import KMeans
+import asyncio
 import httpx
 import os
 import json
@@ -155,21 +156,72 @@ STAT_DEFINITIONS = {
     'opp_strength_diff': {'name': 'Opponent-Strength Split', 'formula': 'PPG vs. weak defenses − PPG vs. strong defenses', 'description': 'How much scoring inflates against weaker competition. A large positive value flags stats padded against bad defenses'},
 }
 
+# How often to ask GitHub whether a cached data file has changed. The check is a
+# conditional GET (If-None-Match with the file's ETag): GitHub answers 304 with no body
+# when nothing changed, so it's cheap, and the ~100MB box-score file is only
+# re-downloaded when the `data` branch actually has new data. raw.githubusercontent.com
+# itself caches for 5 minutes, so checking much more often than this wouldn't help.
+DATA_FRESHNESS_CHECK_SECONDS = 15 * 60
+_LAST_FRESHNESS_CHECK = {}  # filename -> time.time() of the last check
+_DOWNLOAD_LOCKS = {}  # filename -> asyncio.Lock, so concurrent requests share one download
+
+
 async def download_file(url: str, filename: str):
     target_path = os.path.join(CACHE_DIR, filename)
-    if os.path.exists(target_path):
-        mtime = os.path.getmtime(target_path)
-        if datetime.now() - datetime.fromtimestamp(mtime) < timedelta(hours=12):
+    etag_path = target_path + ".etag"
+
+    def recently_checked():
+        return (os.path.exists(target_path) and
+                time.time() - _LAST_FRESHNESS_CHECK.get(filename, 0) < DATA_FRESHNESS_CHECK_SECONDS)
+
+    if recently_checked():
+        return target_path
+
+    lock = _DOWNLOAD_LOCKS.setdefault(filename, asyncio.Lock())
+    async with lock:
+        if recently_checked():  # another request finished the check while we waited
             return target_path
-    
-    async with httpx.AsyncClient() as client:
-        response = await client.get(url, follow_redirects=True)
-        if response.status_code == 200:
-            with open(target_path, "wb") as f:
-                f.write(response.content)
-            return target_path
-        else:
+
+        headers = {}
+        if os.path.exists(target_path) and os.path.exists(etag_path):
+            with open(etag_path) as f:
+                headers["If-None-Match"] = f.read().strip()
+
+        try:
+            async with httpx.AsyncClient(timeout=300) as client:
+                response = await client.get(url, headers=headers, follow_redirects=True)
+        except httpx.HTTPError as e:
+            if os.path.exists(target_path):
+                logger.warning(f"Freshness check for {filename} failed ({e}); using cached copy")
+                _LAST_FRESHNESS_CHECK[filename] = time.time()
+                return target_path
             raise HTTPException(status_code=500, detail=f"Failed to download data from {url}")
+
+        if response.status_code == 304:
+            _LAST_FRESHNESS_CHECK[filename] = time.time()
+            return target_path
+
+        if response.status_code == 200:
+            # Write to a temp file and swap it in, so a reader never sees a partial file.
+            tmp_path = target_path + ".tmp"
+            with open(tmp_path, "wb") as f:
+                f.write(response.content)
+            os.replace(tmp_path, target_path)
+            etag = response.headers.get("etag")
+            if etag:
+                with open(etag_path, "w") as f:
+                    f.write(etag)
+            elif os.path.exists(etag_path):
+                os.remove(etag_path)
+            _LAST_FRESHNESS_CHECK[filename] = time.time()
+            logger.info(f"Downloaded fresh {filename} ({len(response.content) / 1e6:.1f} MB)")
+            return target_path
+
+        if os.path.exists(target_path):
+            logger.warning(f"Freshness check for {filename} returned {response.status_code}; using cached copy")
+            _LAST_FRESHNESS_CHECK[filename] = time.time()
+            return target_path
+        raise HTTPException(status_code=500, detail=f"Failed to download data from {url}")
 
 # Global Team Name Mapping
 TEAM_MAPPING = {
@@ -196,15 +248,17 @@ async def load_games_df():
 async def load_box_scores_df():
     global _BOX_SCORES_CACHE
     
-    # Check if cache is valid (6 hours)
-    now = time.time()
-    if _BOX_SCORES_CACHE['df'] is not None and (now - _BOX_SCORES_CACHE['timestamp'] < 6 * 3600):
+    # download_file() keeps the parquet on disk in sync with the `data` branch (see
+    # DATA_FRESHNESS_CHECK_SECONDS). Reuse the processed DataFrame for as long as that file
+    # is unchanged, and reprocess as soon as a newer one has been downloaded.
+    path = await download_file(BOX_SCORES_URL, "nba_box_scores.parquet")
+    file_mtime = os.path.getmtime(path)
+    if _BOX_SCORES_CACHE['df'] is not None and _BOX_SCORES_CACHE.get('file_mtime') == file_mtime:
         return _BOX_SCORES_CACHE['df']
 
     start_time = time.time()
     logger.info("Starting load_box_scores_df processing...")
-    
-    path = await download_file(BOX_SCORES_URL, "nba_box_scores.parquet")
+
     df = pd.read_parquet(path)
     df = df.loc[df['mp'] > 0].copy()
 
@@ -249,7 +303,8 @@ async def load_box_scores_df():
 
     _BOX_SCORES_CACHE = {
         'df': df,
-        'timestamp': time.time()
+        'timestamp': time.time(),
+        'file_mtime': file_mtime,
     }
     
     logger.info(f"Finished load_box_scores_df processing in {time.time() - start_time:.2f} seconds.")

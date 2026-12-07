@@ -53,7 +53,7 @@ stat columns (DARKO Lite, on/off net rating, home/away & rest & opponent-strengt
 share, Win Shares, etc.) over the full dataset, and writes both files to `--data-dir`.
 `--source scrape` keeps the older in-house scraper (incremental, per `--season`) as a fallback.
 See "Data pipeline" below for where these files live and how the app consumes them.
-`.github/workflows/collect_nba.yml` runs this daily (03:00 UTC, after bbref's job lands) and pushes
+`.github/workflows/collect_nba.yml` runs this every 3 hours (picking up bbref's daily update whenever it lands) and pushes
 the result to the
 `data` branch — see that workflow's comments for the squash-commit mechanics.
 
@@ -73,8 +73,12 @@ Full-stack NBA analytics platform. The React SPA is served by Vite in developmen
   Lite, stocks, net rating, on/off net rating components, home/away & rest & opponent-strength
   splits, impact share, etc.) additively, alongside the original BBRef-native columns — nothing is
   renamed, mutated, or filtered, since other tools consume these same files directly.
-- Disk cache: Files are cached in the OS temp directory (`/tmp/nba_cache/`) and refreshed every 12 hours.
-- In-memory cache: `_BOX_SCORES_CACHE` holds the processed DataFrame and refreshes every 6 hours.
+- Disk cache: Files are cached in the OS temp directory (`<tempdir>/nba_cache/`). At most every
+  15 minutes (`DATA_FRESHNESS_CHECK_SECONDS`) `download_file()` asks GitHub whether the `data`
+  branch file changed, via a conditional GET on its ETag (stored next to it as `*.etag`), and only
+  re-downloads when it has. If GitHub is unreachable, the cached copy is used.
+- In-memory cache: `_BOX_SCORES_CACHE` holds the processed DataFrame and is rebuilt whenever the
+  cached box-score file on disk has been replaced by a newer download.
   `load_box_scores_df()` now just downloads, filters to `mp > 0`, renames a few BBRef column
   variants, and applies `TEAM_MAPPING` — the derived-stat computation itself lives in
   `collect_nba.py`, not here.
