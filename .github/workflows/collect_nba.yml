@@ -8,14 +8,12 @@ name: collect nba data
 
 on:
   schedule:
-    # Every 3 hours (at :17 to avoid GitHub's top-of-hour congestion). bbref's daily job is
-    # scheduled for 13:00 UTC but GitHub routinely starts it 8+ hours late, and delays this
-    # job too, so a single daily run often fired *before* bbref and lagged a full day.
-    # Polling every 3h picks up bbref's update within a few hours whenever it lands; runs
-    # with no new data take ~1 min and skip the commit.
+    # Hourly (at :17 to avoid top-of-hour congestion). GitHub's cron is best-effort and
+    # drops or delays many scheduled runs, so ask often: this picks up bbref's update soon
+    # after it lands. Runs with no new data take ~1 min and skip the commit.
     # Note: GitHub only registers this cron when this file is pushed to main while the
     # workflow is enabled. After re-enabling a disabled workflow, push a change here too.
-    - cron: '17 */3 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:

@@ -53,7 +53,7 @@ stat columns (DARKO Lite, on/off net rating, home/away & rest & opponent-strengt
 share, Win Shares, etc.) over the full dataset, and writes both files to `--data-dir`.
 `--source scrape` keeps the older in-house scraper (incremental, per `--season`) as a fallback.
 See "Data pipeline" below for where these files live and how the app consumes them.
-`.github/workflows/collect_nba.yml` runs this every 3 hours (picking up bbref's daily update whenever it lands) and pushes
+`.github/workflows/collect_nba.yml` runs this hourly (picking up bbref's update whenever it lands) and pushes
 the result to the
 `data` branch — see that workflow's comments for the squash-commit mechanics.
 
