@@ -32,16 +32,10 @@ const CustomTooltip = ({ active, payload, label }) => {
 };
 
 const RadarStats = ({ players, selectedStats, allPlayersData }) => {
-    if (!players || players.length === 0 || !selectedStats || selectedStats.length === 0) return null;
-
-    const statsToShow = selectedStats.map(key => ({
-        key,
-        label: cleanLabel(key)
-    }));
-
-    // Calculate dynamic maxes for each stat to normalize properly
+    // Calculate dynamic maxes for each stat to normalize properly. Hooks must run on every
+    // render, so this sits above the early return below.
     const dynamicMaxes = useMemo(() => {
-        if (!allPlayersData || allPlayersData.length === 0) return {};
+        if (!allPlayersData || allPlayersData.length === 0 || !selectedStats) return {};
         const maxes = {};
         selectedStats.forEach(stat => {
             const values = allPlayersData.map(p => {
@@ -52,6 +46,13 @@ const RadarStats = ({ players, selectedStats, allPlayersData }) => {
         });
         return maxes;
     }, [allPlayersData, selectedStats]);
+
+    if (!players || players.length === 0 || !selectedStats || selectedStats.length === 0) return null;
+
+    const statsToShow = selectedStats.map(key => ({
+        key,
+        label: cleanLabel(key)
+    }));
 
     // Helper to normalize data for radar (0 to 100)
     const getRadarData = () => {

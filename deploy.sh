@@ -42,13 +42,16 @@ echo "🏗️  Building and submitting Docker image to Google Cloud Build..."
 gcloud builds submit --tag "$IMAGE_TAG" .
 
 # Deploy to Cloud Run
+# 8Gi: the processed box scores (~1.4M rows) plus per-request work overflowed 4Gi.
+# Cloud Run needs at least 2 vCPU for more than 4Gi of memory.
 echo "🚀 Deploying to Cloud Run..."
 gcloud run deploy "$APP_NAME" \
     --image "$IMAGE_TAG" \
     --platform managed \
     --region "$REGION" \
     --allow-unauthenticated \
-    --memory 4Gi \
+    --memory 8Gi \
+    --cpu 2 \
     --port 8000
 
 echo "✅ Deployment Complete!"
