@@ -1,51 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import * as d3 from 'd3';
+import { cleanLabel, formatStatValue, formatAxisTick, isBadStat, playerKey } from '../utils/statDisplay';
 
 const BarChart = ({ data, stat, selectedPlayers = [] }) => {
     const svgRef = useRef();
     const containerRef = useRef();
     const tooltipRef = useRef();
-
-    const cleanLabel = (label) => {
-        if (!label) return '';
-        const upper = label.toUpperCase().replace('_PG', '').replace('_PER_36', '');
-
-        const mapping = {
-            'PTS': 'POINTS',
-            'AST': 'ASSISTS',
-            'TRB': 'REBOUNDS',
-            'STL': 'STEALS',
-            'BLK': 'BLOCKS',
-            'TOV': 'TURNOVERS',
-            'PF': 'FOULS',
-            'MP': 'MINUTES',
-            'GMSC': 'GAME SCORE',
-            'PLUS_MINUS': '+/-',
-            'TS_PCT': 'TRUE SHOOTING %',
-            'USG_PCT': 'USAGE %',
-            'FG_PCT': 'FG %',
-            'FG3_PCT': '3P %',
-            'FT_PCT': 'FT %',
-            'AST_PCT': 'ASSIST %',
-            'TRB_PCT': 'REBOUND %',
-            'STL_PCT': 'STEAL %',
-            'BLK_PCT': 'BLOCK %',
-            'TOV_PCT': 'TURNOVER %',
-            'EFG_PCT': 'EFG %',
-            'DARKO_LITE': 'DARKO',
-            'AST_TO_TOV': 'ASSIST TO TOV RATIO',
-            'STOCKS': 'STOCKS',
-            'NET_RTG': 'NET RATING',
-            'PTS_PER_SHOT': 'PTS/SHOT',
-            'FT_RATE': 'FT RATE',
-            'FG3A_RATE': '3PT RATE',
-            'FLOOR_PCT': 'FLOOR %',
-            'WIN_PCT': 'WIN %',
-            'IMPACT_SHARE': 'IMPACT SHARE'
-        };
-
-        return mapping[upper] || upper.replace('_PCT', ' %').replace('_', ' ');
-    };
 
     useEffect(() => {
         if (!data || !stat || data.length === 0) return;
@@ -96,9 +56,9 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
                 .attr("class", "bar-chart-tooltip absolute hidden glass p-3 rounded-xl text-xs pointer-events-none z-50 text-white min-w-[180px] border border-white/10 shadow-2xl");
         }
 
-        // Scales
+        // Scales — use player_label (e.g. "Cameron Boozer '26") if present for display
         const xScale = d3.scaleBand()
-            .domain(sortedData.map(d => d.player))
+            .domain(sortedData.map(playerKey))
             .range([0, chartWidth])
             .padding(0.3);
 
@@ -106,7 +66,7 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
             .domain([Math.min(0, d3.min(values)), d3.max(values) * 1.1])
             .range([chartHeight, 0]);
 
-        const selectedNames = (selectedPlayers || []).map(p => p.player);
+        const selectedNames = (selectedPlayers || []).map(playerKey);
 
         // Bars
         g.selectAll(".bar")
@@ -114,22 +74,16 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
             .enter()
             .append("rect")
             .attr("class", "bar cursor-pointer transition-all duration-300")
-            .attr("x", d => xScale(d.player))
+            .attr("x", d => xScale(playerKey(d)))
             .attr("y", d => d[stat] >= 0 ? yScale(d[stat]) : yScale(0))
             .attr("width", xScale.bandwidth())
             .attr("height", d => Math.abs(yScale(0) - yScale(d[stat])))
-            .attr("fill", d => selectedNames.includes(d.player) ? "#38bdf8" : "#818cf8")
-            .attr("opacity", d => selectedNames.includes(d.player) ? 1 : 0.6)
+            .attr("fill", d => selectedNames.includes(playerKey(d)) ? "#38bdf8" : "#818cf8")
+            .attr("opacity", d => selectedNames.includes(playerKey(d)) ? 1 : 0.6)
             .attr("rx", 4)
             .on("mouseover", (event, d) => {
                 const z = (d[stat] - mean) / std;
                 const absZ = Math.abs(z);
-
-                const isBadStat = (s) => {
-                    const l = s.toLowerCase();
-                    if (l.includes('ast_to_tov')) return false;
-                    return l.includes('tov') || l.includes('pf') || l.includes('missed') || l.includes('drtg');
-                };
 
                 const isBad = isBadStat(stat);
                 const effectiveZ = isBad ? -z : z;
@@ -178,23 +132,12 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
                 tooltip.classed("hidden", false)
                     .html(`
                         <div class="mb-2 border-b border-white/10 pb-2">
-                            <div class="font-bold text-sm text-white">${d.player}</div>
+                            <div class="font-bold text-sm text-white">${d.player_label || d.player}</div>
                             <div class="text-[10px] text-slate-400 font-medium mt-0.5">${d.team || ''}</div>
                         </div>
                         <div class="flex justify-between items-center gap-4">
                             <span class="text-slate-400 uppercase text-[9px] font-bold tracking-wider">${cleanLabel(stat)}</span>
-                            <span class="font-mono font-bold text-primary-400 text-xs">${(() => {
-                            const k = stat.toLowerCase();
-                            const val = d[stat];
-                            const decimalStats = ['ts_pct', 'fg_pct', 'fg3_pct', 'ft_pct', 'efg_pct', 'win_pct', 'impact_share'];
-                            if (decimalStats.some(s => k.includes(s))) {
-                                return `${(val * 100).toFixed(1)}%`;
-                            }
-                            if (k.endsWith('pct')) {
-                                return `${val.toFixed(1)}%`;
-                            }
-                            return val.toFixed(1).replace('.0', '');
-                        })()}</span>
+                            <span class="font-mono font-bold text-primary-400 text-xs">${formatStatValue(stat, d[stat])}</span>
                         </div>
                         <div class="mt-2 pt-2 border-t border-white/5 flex justify-between items-center">
                             <span class="text-[9px] text-slate-500 font-bold uppercase tracking-widest">Z-RATING</span>
@@ -212,7 +155,7 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
             })
             .on("mouseout", (event, d) => {
                 d3.select(event.currentTarget)
-                    .attr("opacity", selectedNames.includes(d.player) ? 1 : 0.6)
+                    .attr("opacity", selectedNames.includes(playerKey(d)) ? 1 : 0.6)
                     .attr("stroke", "none");
                 tooltip.classed("hidden", true);
             });
@@ -232,17 +175,7 @@ const BarChart = ({ data, stat, selectedPlayers = [] }) => {
         // Y Axis
         const yAxisScale = d3.axisLeft(yScale)
             .ticks(8)
-            .tickFormat(d => {
-                const k = stat.toLowerCase();
-                const decimalStats = ['ts_pct', 'fg_pct', 'fg3_pct', 'ft_pct', 'efg_pct', 'win_pct', 'impact_share'];
-                if (decimalStats.some(s => k.includes(s))) {
-                    return `${(d * 100).toFixed(0)}%`;
-                }
-                if (k.endsWith('pct')) {
-                    return `${d.toFixed(0)}%`;
-                }
-                return d3.format(".1f")(d);
-            });
+            .tickFormat(d => formatAxisTick(stat, d));
 
         g.append("g")
             .call(yAxisScale)

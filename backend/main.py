@@ -1,6 +1,6 @@
 import pandas as pd
 import numpy as np
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sklearn.preprocessing import StandardScaler
@@ -22,6 +22,7 @@ from ai.client import AIClient
 from ai.settings import load_settings, save_settings, get_ai_client_config
 from ai.prompts import ANALYSIS_SYSTEM_PROMPT, get_interpretation_prompt
 from ai.query_log import append_entry, read_entries, get_summary as get_log_summary
+from security import require_admin, rate_limit_llm, ADMIN_TOKEN_HEADER
 
 # Global cache for processed data
 _BOX_SCORES_CACHE = {
@@ -39,13 +40,13 @@ from fastapi.responses import FileResponse
 
 app = FastAPI(title="NBA Aaronlytics API")
 
-# Enable CORS
+# CORS: production serves the frontend from this same origin, and the Vite dev server proxies
+# /api, so cross-origin access is only needed when hitting the API directly from the dev server.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Content-Type", ADMIN_TOKEN_HEADER],
 )
 
 # API Routes defined below...
@@ -77,7 +78,9 @@ MASTER_STATS_LIST = [
     # Rest / back-to-back split
     'pts_b2b', 'pts_rest', 'b2b_dropoff',
     # Opponent-strength split
-    'pts_vs_strong_def', 'pts_vs_weak_def', 'opp_strength_diff'
+    'pts_vs_strong_def', 'pts_vs_weak_def', 'opp_strength_diff',
+    # Win Shares
+    'off_win_shares', 'def_win_shares', 'win_shares'
 ]
 
 # Comprehensive stat definitions with formulas (sourced from Basketball Reference)
@@ -154,6 +157,12 @@ STAT_DEFINITIONS = {
     'pts_vs_strong_def': {'name': 'Points vs. Strong Defense', 'formula': 'Average points vs. opponents allowing fewer points than the season median', 'description': 'Average scoring against tougher, below-median-scoring-allowed defenses'},
     'pts_vs_weak_def': {'name': 'Points vs. Weak Defense', 'formula': 'Average points vs. opponents allowing more points than the season median', 'description': 'Average scoring against weaker, above-median-scoring-allowed defenses'},
     'opp_strength_diff': {'name': 'Opponent-Strength Split', 'formula': 'PPG vs. weak defenses − PPG vs. strong defenses', 'description': 'How much scoring inflates against weaker competition. A large positive value flags stats padded against bad defenses'},
+
+    # Win Shares (Dean Oliver methodology, reimplemented and validated against real
+    # historical season totals — see scripts/collect_nba.py for the full derivation)
+    'off_win_shares': {'name': 'Offensive Win Shares', 'formula': '(Points Produced − 92% of league-average scoring efficiency) ÷ marginal points per win', 'description': "Estimated wins credited to a player's offense: their own scoring plus assist and offensive-rebound credit, valued relative to a replacement-level baseline"},
+    'def_win_shares': {'name': 'Defensive Win Shares', 'formula': '(108% of league-average points allowed − estimated points allowed) ÷ marginal points per win', 'description': "Estimated wins credited to a player's defense, from steals/blocks/defensive rebounding context valued relative to a replacement-level baseline. Less precise than Offensive Win Shares — treat as directional"},
+    'win_shares': {'name': 'Win Shares', 'formula': 'Offensive Win Shares + Defensive Win Shares', 'description': "Estimated total wins a player is individually responsible for, based on box score production. Validated against LeBron James's real 2012-13 season (22.1 real vs. 21.96 computed)"},
 }
 
 # How often to ask GitHub whether a cached data file has changed. The check is a
@@ -426,7 +435,8 @@ async def compare_player(
             'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
             'pts_home': 'mean', 'pts_away': 'mean',
             'pts_b2b': 'mean', 'pts_rest': 'mean',
-            'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
+            'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean',
+            'off_win_shares': 'sum', 'def_win_shares': 'sum', 'win_shares': 'sum'
         }
         agg_dict = {k: v for k, v in agg_rules.items() if k in df_filtered.columns}
         df_agg = df_filtered.groupby('player').agg(agg_dict).reset_index()
@@ -450,7 +460,7 @@ async def compare_player(
         df_processed = df_processed[df_processed['mp'] >= min_minutes].copy()
         
         # Generate _pg stats
-        total_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'mp', 'all_stat', 'missed_shots', 'wins']
+        total_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'mp', 'all_stat', 'missed_shots', 'wins', 'win_shares', 'off_win_shares', 'def_win_shares']
         for col in total_cols:
             if col in df_processed.columns:
                 df_processed[f'{col}_pg'] = df_processed[col] / df_processed['gp']
@@ -620,8 +630,11 @@ async def analyze(
     elif seasons:
         # Discrete season-set population filter (e.g. comparing one player's 1995-96 season
         # against a different player's 2001-02 season) - takes precedence over a continuous
-        # date range when both are somehow provided.
+        # date range when both are somehow provided. load_box_scores_df()'s df has no season
+        # column of its own (that lives on games_df, keyed by game_id), so it must be merged
+        # in before filtering - also needed downstream for aggregate_by=player_season grouping.
         season_list = [int(s.strip()) for s in seasons.split(',') if s.strip()]
+        df = df.merge(games_df[['game_id', 'season']], on='game_id', how='left')
         df = df[df['season'].isin(season_list)].copy()
     elif start_date and end_date:
         df = df.merge(games_df[['game_id', 'date']], on='game_id', suffixes=('', '_game'))
@@ -632,6 +645,11 @@ async def analyze(
 
     if df.empty:
         return {"error": "No data found for criteria"}
+
+    # player_season grouping needs a season column too - already merged in by the `seasons`
+    # branch above, but the game_id/date-range branches don't touch it, so backfill here.
+    if aggregate_by == 'player_season' and 'season' not in df.columns:
+        df = df.merge(games_df[['game_id', 'season']], on='game_id', how='left')
 
     # First, add a date column if we're doing custom range analysis (for chronological team ordering)
     if 'date' not in df.columns and (start_date or end_date or seasons):
@@ -658,7 +676,8 @@ async def analyze(
         'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
         'pts_home': 'mean', 'pts_away': 'mean',
         'pts_b2b': 'mean', 'pts_rest': 'mean',
-        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
+        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean',
+        'off_win_shares': 'sum', 'def_win_shares': 'sum', 'win_shares': 'sum'
     }
     agg_dict = {k: v for k, v in agg_rules.items() if k in df.columns}
 
@@ -702,7 +721,7 @@ async def analyze(
     players_after = len(df_processed)
 
     # Generate _pg (Per Game) versions for totals
-    total_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'mp', 'all_stat', 'missed_shots', 'wins']
+    total_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'mp', 'all_stat', 'missed_shots', 'wins', 'win_shares', 'off_win_shares', 'def_win_shares']
     for col in total_cols:
         if col in df_processed.columns:
             df_processed[f'{col}_pg'] = df_processed[col] / df_processed['gp']
@@ -905,7 +924,7 @@ class QueryLogEntry(BaseModel):
     timestamp: Optional[str] = None
 
 
-@app.post("/api/ai/insights")
+@app.post("/api/ai/insights", dependencies=[Depends(rate_limit_llm)])
 async def ai_insights(body: AIInsightsRequest):
     """
     Given the result data from /api/ai/analyze, ask the LLM to narrate
@@ -1100,7 +1119,7 @@ async def get_ai_settings():
     return result
 
 
-@app.post("/api/ai/settings")
+@app.post("/api/ai/settings", dependencies=[Depends(require_admin)])
 async def update_ai_settings(body: AISettings):
     """Update AI backend configuration.
     
@@ -1181,8 +1200,7 @@ async def query_log_entries(limit: int = 50):
     return {"entries": list(reversed(entries))[:limit], "total": len(entries)}
 
 
-@app.post("/api/ai/interpret")
-
+@app.post("/api/ai/interpret", dependencies=[Depends(rate_limit_llm)])
 async def ai_interpret(body: AIQuery):
     """
     Step 1: Interpret a plain-English query into a structured analysis plan.
@@ -1272,7 +1290,7 @@ async def ai_interpret(body: AIQuery):
     }
 
 
-@app.post("/api/ai/analyze")
+@app.post("/api/ai/analyze", dependencies=[Depends(rate_limit_llm)])
 async def ai_analyze(body: AIQuery):
     """
     Full pipeline: interpret query → fetch data → compute analysis → return results.
@@ -1336,7 +1354,8 @@ async def ai_analyze(body: AIQuery):
         'on_court_plus_minus': 'sum', 'on_court_mp': 'sum', 'has_plus_minus': 'sum',
         'pts_home': 'mean', 'pts_away': 'mean',
         'pts_b2b': 'mean', 'pts_rest': 'mean',
-        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean'
+        'pts_vs_strong_def': 'mean', 'pts_vs_weak_def': 'mean',
+        'off_win_shares': 'sum', 'def_win_shares': 'sum', 'win_shares': 'sum'
     }
     agg_dict = {k: v for k, v in agg_rules.items() if k in df.columns}
     df_agg = df.groupby('player').agg(agg_dict).reset_index()
@@ -1350,7 +1369,7 @@ async def ai_analyze(body: AIQuery):
     df_agg['pts_cv'] = (df_agg['player'].map(pts_std).fillna(0) / pts_mean_pg.replace(0, 1)) * 100
 
     # Per-game and per-36-minute stats for all key counting stats including 3PM
-    per_game_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'wins', 'fg3m', 'fg3a', 'fga', 'fg']
+    per_game_cols = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'wins', 'fg3m', 'fg3a', 'fga', 'fg', 'win_shares', 'off_win_shares', 'def_win_shares']
     for col in per_game_cols:
         if col in df_agg.columns:
             df_agg[f'{col}_pg'] = df_agg[col] / df_agg['gp'].replace(0, 1)

@@ -16,6 +16,8 @@ import RadarStats from './RadarStats';
 import BarChart from './BarChart';
 import HeatmapStats from './HeatmapStats';
 import PlayerAdder from './PlayerAdder';
+import { cleanLabel } from '../utils/statDisplay';
+import { adminHeaders, saveAiSettings } from '../utils/adminToken';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -28,7 +30,8 @@ const EXAMPLE_QUERIES = [
     "Compare Steph Curry and Kevin Durant over their careers",
 ];
 
-const COUNTING_STATS = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'all_stat', 'missed_shots', 'stocks', 'wins'];
+// all_stat (PTS+TRB+AST) hidden for now - kept computed server-side, just not offered as a pickable stat
+const COUNTING_STATS = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'missed_shots', 'stocks', 'wins', 'win_shares', 'off_win_shares', 'def_win_shares'];
 const RATE_STATS = ['fg_pct', 'fg3_pct', 'ft_pct', 'ts_pct', 'usg_pct', 'bpm', 'gmsc', 'darko_lite', 'ortg', 'drtg', 'ast_pct', 'trb_pct', 'stl_pct', 'blk_pct', 'tov_pct', 'ast_to_tov', 'net_rtg', 'pts_per_shot', 'ft_rate', 'fg3a_rate', 'efg_pct', 'floor_pct', 'win_pct', 'impact_share'];
 
 const STAT_PRESETS = {
@@ -483,25 +486,7 @@ const SimilarityResults = ({ similarity, playersData, metrics }) => {
 };
 
 // ─── Shared stat label helpers for dispatch panel ────────────────────────────
-
-const DISPATCH_CLEAN_LABEL = (stat) => {
-    if (!stat) return '';
-    const upper = stat.toUpperCase().replace('_PG', '').replace('_PER_36', '');
-    const mapping = {
-        'PTS': 'POINTS', 'AST': 'ASSISTS', 'TRB': 'REBOUNDS', 'STL': 'STEALS',
-        'BLK': 'BLOCKS', 'TOV': 'TURNOVERS', 'PF': 'FOULS', 'MP': 'MINUTES',
-        'GMSC': 'GAME SCORE', 'PLUS_MINUS': '+/-', 'TS_PCT': 'TRUE SHOOTING %',
-        'USG_PCT': 'USAGE %', 'FG_PCT': 'FG %', 'FG3_PCT': '3P %', 'FT_PCT': 'FT %',
-        'AST_PCT': 'ASSIST %', 'TRB_PCT': 'REBOUND %', 'STL_PCT': 'STEAL %',
-        'BLK_PCT': 'BLOCK %', 'TOV_PCT': 'TURNOVER %', 'EFG_PCT': 'EFG %',
-        'DARKO_LITE': 'DARKO', 'AST_TO_TOV': 'ASSIST TO TOV RATIO', 'STOCKS': 'STOCKS',
-        'NET_RTG': 'NET RATING', 'PTS_PER_SHOT': 'PTS/SHOT', 'FT_RATE': 'FT RATE',
-        'FG3A_RATE': '3PT RATE', 'FLOOR_PCT': 'FLOOR %', 'WIN_PCT': 'WIN %',
-        'IMPACT_SHARE': 'IMPACT SHARE', 'FG3M': '3PM', 'FG3A': '3PA', 'ALL_STAT': 'ALL STAT',
-        'MISSED_SHOTS': 'MISSED SHOTS', 'WINS': 'WINS'
-    };
-    return mapping[upper] || upper.replace(/_PCT/g, ' %').replace(/_/g, ' ');
-};
+// (cleanLabel itself now lives in utils/statDisplay - see import above)
 
 const getCurrentStatsForMode = (mode) => {
     const suffix = mode === 'per_game' ? '_pg' : mode === 'per_36' ? '_per_36' : '';
@@ -537,8 +522,6 @@ const DispatchAnalysisResults = ({ analysisData, statDefinitions, aggregationMod
     }, [analysisData]);
 
     const availableStats = analysisData?.available_stats || getCurrentStatsForMode(aggregationMode);
-
-    const cleanLabel = DISPATCH_CLEAN_LABEL;
 
     const handlePlayerSelect = (player) => {
         if (!player) { setSelectedPlayers([]); return; }
@@ -1020,7 +1003,7 @@ const AnalysisDispatchPanel = ({ dispatch, onNewQuery }) => {
                                                 : 'bg-white/5 text-slate-500 hover:bg-white/10 hover:text-slate-300'
                                             }`}
                                     >
-                                        {DISPATCH_CLEAN_LABEL(stat)}
+                                        {cleanLabel(stat)}
                                     </button>
                                 );
                             })}
@@ -1264,7 +1247,7 @@ const ModelSelector = ({ model, backend, onChange }) => {
             // Read current settings so we can preserve keys the user didn't type
             const settingsRes = await axios.get('/api/ai/settings');
             const current = settingsRes.data;
-            const res = await axios.post('/api/ai/settings', {
+            const res = await saveAiSettings({
                 backend: current.backend || 'ollama',
                 model: current.model || model,
                 // Only overwrite a key if the user typed something; otherwise send sentinel 'KEEP'
@@ -1301,7 +1284,7 @@ const ModelSelector = ({ model, backend, onChange }) => {
             // Read existing settings first so we don't wipe saved API keys
             const settingsRes = await axios.get('/api/ai/settings');
             const current = settingsRes.data;
-            await axios.post('/api/ai/settings', {
+            await saveAiSettings({
                 backend: providerId,
                 model: modelId,
                 google_api_key: '__KEEP__',
@@ -1310,6 +1293,7 @@ const ModelSelector = ({ model, backend, onChange }) => {
             onChange(modelId, providerId);
         } catch (e) {
             console.error('Failed to save model', e);
+            window.alert(`Couldn't switch model: ${e.response?.data?.detail || e.message}`);
         } finally {
             setSaving(false);
         }
@@ -1533,7 +1517,7 @@ export default function AskAI() {
                 top_players: top,
                 players_data: (res.players_data || []).slice(0, 200), // cap to avoid huge payload
                 date_range: res.date_range,
-            });
+            }, { headers: adminHeaders() });
             setInsights(ins.data);
         } catch (e) {
             console.error('Insights error', e);
@@ -1558,7 +1542,7 @@ export default function AskAI() {
         setRatingSubmitted(false);
 
         try {
-            const res = await axios.post('/api/ai/analyze', { query: finalQuery });
+            const res = await axios.post('/api/ai/analyze', { query: finalQuery }, { headers: adminHeaders() });
             const responseMs = Math.round(performance.now() - submitTimeRef.current);
             const data = res.data;
 
