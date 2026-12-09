@@ -1,4 +1,5 @@
 import pandas as pd
+import pyarrow.parquet as pq
 import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -250,8 +251,14 @@ TEAM_MAPPING = {
 # These frames are shared across requests (and threads): treat them as read-only, and
 # copy before adding or changing columns.
 _GAMES_CACHE = {'df': None, 'file_mtime': None}
-_GAMES_LOCK = asyncio.Lock()
-_BOX_LOCK = asyncio.Lock()
+# Locks so concurrent requests share one rebuild. Created on first use, inside the running
+# event loop: on Python 3.9 an asyncio.Lock binds to the loop current at construction, and one
+# made at import time belongs to a different loop than uvicorn's.
+_PROCESS_LOCKS = {}
+
+
+def _process_lock(name: str) -> asyncio.Lock:
+    return _PROCESS_LOCKS.setdefault(name, asyncio.Lock())
 
 
 def _process_games(path: str) -> pd.DataFrame:
@@ -262,6 +269,8 @@ def _process_games(path: str) -> pd.DataFrame:
     if 'visitor_team' in df.columns:
         df['visitor_team'] = df['visitor_team'].replace(TEAM_MAPPING)
     df['date'] = pd.to_datetime(df['date'])
+    # A few games appear twice (rescraped with a corrected score); keep the latest row.
+    df = df.drop_duplicates('game_id', keep='last').reset_index(drop=True)
     return df
 
 
@@ -270,7 +279,7 @@ async def load_games_df():
     file_mtime = os.path.getmtime(path)
     if _GAMES_CACHE['df'] is not None and _GAMES_CACHE['file_mtime'] == file_mtime:
         return _GAMES_CACHE['df']
-    async with _GAMES_LOCK:
+    async with _process_lock('games'):
         if _GAMES_CACHE['df'] is None or _GAMES_CACHE['file_mtime'] != file_mtime:
             df = await asyncio.to_thread(_process_games, path)
             _GAMES_CACHE.update(df=df, file_mtime=file_mtime)
@@ -281,8 +290,14 @@ def _process_box_scores(path: str, games_df: pd.DataFrame) -> dict:
     start_time = time.time()
     logger.info("Starting load_box_scores_df processing...")
 
-    df = pd.read_parquet(path)
-    df = df.loc[df['mp'] > 0].copy()
+    # Memory matters here: the full file is ~1.4M rows x ~75 columns and Cloud Run instances
+    # have 4 GiB, including the in-memory /tmp holding the parquet. So filter and sort in Arrow
+    # (cheaper than pandas object columns), then convert with self_destruct so Arrow's buffers
+    # are freed as the DataFrame is built, and avoid further whole-frame copies below.
+    table = pq.read_table(path, filters=[('mp', '>', 0)])
+    table = table.sort_by([('player', 'ascending'), ('date', 'ascending')])  # stable
+    df = table.to_pandas(self_destruct=True, split_blocks=True)
+    del table
 
     # Apply Team Name Mapping
     if 'team' in df.columns:
@@ -297,7 +312,7 @@ def _process_box_scores(path: str, games_df: pd.DataFrame) -> dict:
         'fg_pct': 'fg_pct',
         'ft_pct': 'ft_pct'
     }
-    df = df.rename(columns=col_map)
+    df.rename(columns=col_map, inplace=True)
     
     # Process numeric columns and clean plus_minus
     num_cols = MASTER_STATS_LIST + ['mp', 'fga', 'fg', 'fta', 'ft', 'fg3a', 'fg3m']
@@ -325,15 +340,13 @@ def _process_box_scores(path: str, games_df: pd.DataFrame) -> dict:
 
     # Game-level fields the endpoints filter and group on, joined once here rather than on
     # every request. The box scores carry their own game date; season comes from the games
-    # table. A handful of games appear twice in the games table (rescraped with a corrected
-    # score), so keep one row per game_id or the join would double those games' box scores.
-    season_by_game = games_df.drop_duplicates('game_id', keep='last')[['game_id', 'season']]
-    df = df.merge(season_by_game, on='game_id', how='left')
+    # table, already one row per game_id (see _process_games), so the join can't duplicate rows.
+    df['season'] = df['game_id'].map(games_df.set_index('game_id')['season'])
     df['date'] = pd.to_datetime(df['date'])
     df['year'] = df['date'].dt.year
     df['decade'] = (df['year'] // 10) * 10
-    # Chronological per player, so endpoints that take "first N games" needn't re-sort.
-    df = df.sort_values(['player', 'date'], kind='stable').reset_index(drop=True)
+    # Rows are already chronological per player (sorted in Arrow above), so endpoints that
+    # take "first N games" needn't re-sort.
 
     # Career summary per player, for the /api/players search box.
     players = df.groupby('player').agg(
@@ -356,7 +369,7 @@ async def _load_box_scores_bundle() -> dict:
     key = (os.path.getmtime(path), _GAMES_CACHE['file_mtime'])
     if _BOX_SCORES_CACHE.get('key') == key:
         return _BOX_SCORES_CACHE
-    async with _BOX_LOCK:
+    async with _process_lock('box_scores'):
         if _BOX_SCORES_CACHE.get('key') != key:
             bundle = await asyncio.to_thread(_process_box_scores, path, games_df)
             _BOX_SCORES_CACHE.update(bundle, key=key, timestamp=time.time())

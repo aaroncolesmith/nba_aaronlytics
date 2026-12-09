@@ -405,7 +405,7 @@ const PCAPlot = ({
                                     const d2 = node.data;
                                     const dx = newX(d2.pca_x) - x, dy = newY(d2.pca_y) - y;
                                     if (dx * dx + dy * dy < searchRadius * searchRadius) count++;
-                                } while (node = node.next);
+                                } while ((node = node.next));
                             }
                             return x1 > x + searchRadius || x2 < x - searchRadius || y1 > y + searchRadius || y2 < y - searchRadius;
                         });
