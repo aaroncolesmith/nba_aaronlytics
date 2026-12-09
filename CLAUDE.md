@@ -106,9 +106,10 @@ FastAPI application with five groups of endpoints:
 
 ### AI module (`backend/ai/`)
 - `client.py`: `AIClient` supports three backends — **Ollama** (local, OpenAI-compatible), **Gemini** (Google), **NVIDIA NIM** (OpenAI-compatible cloud).
-- `settings.py` + `ai_settings.json`: stores active backend/model and API keys. Keys can also be set via `GOOGLE_API_KEY` / `NVIDIA_API_KEY` environment variables.
+- `store.py`: where the non-secret AI state lives, chosen by `AI_STORAGE`: `file` (default; `backend/ai_settings.json` + `backend/query_log.jsonl`) or `firestore` (production, set by `deploy.sh`: document `ai_config/settings` and collection `ai_query_log`). Store calls block, so use them from plain `def` routes or `asyncio.to_thread`.
+- `settings.py`: active backend/model via the store, cached 30s. API keys come only from `GOOGLE_API_KEY` / `NVIDIA_API_KEY` env vars (Secret Manager on Cloud Run); locally the settings route may also write them to `backend/.env`, but on Cloud Run it refuses new keys with a 400.
 - `prompts.py`: All LLM system prompts. The interpreter converts free-text queries into a structured JSON analysis plan with fields like `analysis_type`, `metrics`, `start_date`, `end_date`, and `dispatch_mode`.
-- `query_log.py`: Writes per-query timing and ratings to `backend/query_log.jsonl` for model benchmarking.
+- `query_log.py`: Writes per-query timing and ratings through the store for model benchmarking. The public log-write routes are rate-limited (`rate_limit_log_writes` in `security.py`) and size-capped, since entries are kept durably.
 
 ### Frontend (`frontend/src/`)
 Single `App.jsx` (~1800 lines) containing all views and a shared `AnalysisResults` component. Views are controlled by the `view` state: `game`, `custom`, `compare`, `ask`, `perf`, `college`.
@@ -121,7 +122,7 @@ Single `App.jsx` (~1800 lines) containing all views and a shared `AnalysisResult
 - `HeatmapStats.jsx` — Heatmap alternative to the radar chart.
 - `BarChart.jsx` — Per-stat distribution chart ranked by PCA importance.
 - `AskAI.jsx` — Natural language query interface; calls `/api/ai/analyze` and renders inline results or dispatches to the existing analysis views.
-- `AIPerformanceLog.jsx` — Reads `query_log.jsonl` summary for model benchmarking.
+- `AIPerformanceLog.jsx` — Reads the query-log summary (`/api/ai/log/summary`) for model benchmarking.
 
 ### Stat naming conventions
 - Raw totals: `pts`, `ast`, `trb`, etc.

@@ -1,20 +1,35 @@
-import os
-import json
+"""
+AI backend configuration.
+
+- backend/model: stored via ai.store (a local JSON file, or Firestore in production), cached
+  in memory for SETTINGS_CACHE_SECONDS so AI requests don't each read the store.
+- API keys: GOOGLE_API_KEY / NVIDIA_API_KEY environment variables. On Cloud Run these come
+  from Secret Manager (`gcloud run services update --update-secrets ...`). Locally they can
+  also live in backend/.env, which the settings route may write; it never does on Cloud Run.
+"""
 import logging
-from typing import Dict, Any
+import os
+import threading
+import time
+from typing import Any, Dict
+
+from ai.store import get_store
 
 logger = logging.getLogger(__name__)
 
-_BACKEND_DIR = os.path.dirname(os.path.dirname(__file__))
-SETTINGS_FILE = os.path.join(_BACKEND_DIR, "ai_settings.json")
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_FILE = os.path.join(_BACKEND_DIR, ".env")
 
-DEFAULT_SETTINGS = {
-    "backend": "ollama",
-    "model": "qwen2.5:7b",
-    "google_api_key": "",
-    "nvidia_api_key": ""
-}
+DEFAULT_BACKEND = "ollama"
+DEFAULT_MODEL = "qwen2.5:7b"
+SETTINGS_CACHE_SECONDS = 30
+
+_cache: Dict[str, Any] = {"value": None, "at": 0.0}
+_cache_lock = threading.Lock()
+
+
+def on_cloud_run() -> bool:
+    return bool(os.environ.get("K_SERVICE"))
 
 
 def _read_env_file() -> Dict[str, str]:
@@ -44,54 +59,56 @@ def _write_env_file(google_key: str, nvidia_key: str):
         logger.error(f"Error writing .env file: {e}")
 
 
+def _load_backend_model() -> Dict[str, str]:
+    with _cache_lock:
+        if _cache["value"] is not None and time.time() - _cache["at"] < SETTINGS_CACHE_SECONDS:
+            return dict(_cache["value"])
+    value = {"backend": DEFAULT_BACKEND, "model": DEFAULT_MODEL}
+    try:
+        stored = get_store().get_settings() or {}
+        value["backend"] = stored.get("backend") or DEFAULT_BACKEND
+        value["model"] = stored.get("model") or DEFAULT_MODEL
+    except Exception as e:
+        # Keep serving with defaults (and retry after the cache window) if storage is down.
+        logger.error(f"Error loading AI settings: {e}")
+    with _cache_lock:
+        _cache["value"], _cache["at"] = value, time.time()
+    return dict(value)
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _cache["value"], _cache["at"] = None, 0.0
+
+
 def load_settings() -> Dict[str, Any]:
-    data = DEFAULT_SETTINGS.copy()
-
-    # Backend/model from JSON (no secrets stored here)
-    if os.path.exists(SETTINGS_FILE):
-        try:
-            with open(SETTINGS_FILE) as f:
-                file_data = json.load(f)
-            data["backend"] = file_data.get("backend", data["backend"])
-            data["model"] = file_data.get("model", data["model"])
-            # Defensively strip legacy keys if someone still has old JSON
-            data.pop("google_api_key", None)
-            data.pop("nvidia_api_key", None)
-            data["google_api_key"] = ""
-            data["nvidia_api_key"] = ""
-        except Exception as e:
-            logger.error(f"Error loading AI settings: {e}")
-
-    # API keys: os.environ takes priority, then .env file
-    env_file = _read_env_file()
+    data: Dict[str, Any] = _load_backend_model()
+    env_file = {} if on_cloud_run() else _read_env_file()
     data["google_api_key"] = os.environ.get("GOOGLE_API_KEY") or env_file.get("GOOGLE_API_KEY", "")
     data["nvidia_api_key"] = os.environ.get("NVIDIA_API_KEY") or env_file.get("NVIDIA_API_KEY", "")
-
     return data
 
 
 def save_settings(settings: Dict[str, Any]):
-    # Persist backend/model to JSON — no secrets
-    try:
-        with open(SETTINGS_FILE, "w") as f:
-            json.dump({
-                "backend": settings.get("backend", "ollama"),
-                "model": settings.get("model", "qwen2.5:7b"),
-            }, f, indent=4)
-    except Exception as e:
-        logger.error(f"Error saving AI settings: {e}")
+    """Persist backend/model. Raises if the store can't be written, so callers can report it."""
+    get_store().put_settings({
+        "backend": settings.get("backend") or DEFAULT_BACKEND,
+        "model": settings.get("model") or DEFAULT_MODEL,
+    })
+    clear_cache()
 
-    # Persist API keys to .env
-    _write_env_file(
-        google_key=settings.get("google_api_key") or "",
-        nvidia_key=settings.get("nvidia_api_key") or "",
-    )
+    # Keys go to .env only for local development; on Cloud Run they come from Secret Manager.
+    if not on_cloud_run():
+        _write_env_file(
+            google_key=settings.get("google_api_key") or "",
+            nvidia_key=settings.get("nvidia_api_key") or "",
+        )
 
 
 def get_ai_client_config():
     settings = load_settings()
-    backend = settings.get("backend", "ollama")
-    model = settings.get("model", "qwen2.5:7b")
+    backend = settings.get("backend", DEFAULT_BACKEND)
+    model = settings.get("model", DEFAULT_MODEL)
     key = (
         settings.get("google_api_key") if backend == "gemini"
         else settings.get("nvidia_api_key") if backend == "nvidia"

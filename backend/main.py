@@ -15,15 +15,15 @@ import logging
 from datetime import datetime, timedelta
 import time
 import tempfile
-from typing import List, Optional
-from pydantic import BaseModel
+from typing import Annotated, List, Optional
+from pydantic import BaseModel, Field
 
 # AI Module Imports
 from ai.client import AIClient
-from ai.settings import load_settings, save_settings, get_ai_client_config
+from ai.settings import load_settings, save_settings, get_ai_client_config, on_cloud_run
 from ai.prompts import ANALYSIS_SYSTEM_PROMPT, get_interpretation_prompt
 from ai.query_log import append_entry, read_entries, get_summary as get_log_summary
-from security import require_admin, rate_limit_llm, ADMIN_TOKEN_HEADER
+from security import require_admin, rate_limit_llm, rate_limit_log_writes, ADMIN_TOKEN_HEADER
 
 # Global cache for processed data
 _BOX_SCORES_CACHE = {
@@ -935,15 +935,20 @@ class AIInsightsRequest(BaseModel):
     date_range: Optional[dict] = None
 
 class QueryLogEntry(BaseModel):
-    query: str
-    model: str
-    analysis_type: Optional[str] = None
-    metrics_used: Optional[List[str]] = []
+    # Size caps: these are stored durably and the endpoints are public.
+    query: str = Field(max_length=2000)
+    model: Optional[str] = Field(default=None, max_length=200)
+    analysis_type: Optional[str] = Field(default=None, max_length=100)
+    metrics_used: Optional[List[Annotated[str, Field(max_length=100)]]] = Field(default=[], max_length=50)
     player_count: Optional[int] = None
     response_time_ms: Optional[float] = None   # submit → data received
     render_time_ms: Optional[float] = None     # submit → component rendered
-    rating: Optional[int] = None               # 1-10 user rating
-    timestamp: Optional[str] = None
+    rating: Optional[int] = Field(default=None, ge=1, le=10)  # 1-10 user rating
+    timestamp: Optional[str] = None            # ignored: the server sets it
+
+
+class RatingUpdate(QueryLogEntry):
+    query: str = Field(default="", max_length=2000)
 
 
 @app.post("/api/ai/insights", dependencies=[Depends(rate_limit_llm)])
@@ -952,7 +957,7 @@ async def ai_insights(body: AIInsightsRequest):
     Given the result data from /api/ai/analyze, ask the LLM to narrate
     3-4 concise, specific, data-driven insights about the findings.
     """
-    config = get_ai_client_config()
+    config = await asyncio.to_thread(get_ai_client_config)
     client = AIClient(backend=config["backend"], model=config["model"], api_key=config["api_key"])
 
     # Build a tight data summary to pass to the LLM (avoid giant payloads)
@@ -1128,7 +1133,7 @@ def get_all_models():
 
 
 @app.get("/api/ai/settings")
-async def get_ai_settings():
+def get_ai_settings():
     """Return current AI backend configuration (keys are masked)."""
     settings = load_settings()
     # Mask keys for security
@@ -1142,12 +1147,20 @@ async def get_ai_settings():
 
 
 @app.post("/api/ai/settings", dependencies=[Depends(require_admin)])
-async def update_ai_settings(body: AISettings):
+def update_ai_settings(body: AISettings):
     """Update AI backend configuration.
     
     If google_api_key or nvidia_api_key is the sentinel '__KEEP__',
     the existing stored key is preserved (used when only switching models).
+    On Cloud Run keys can't be set here: they come from Secret Manager.
     """
+    new_keys = [k for k in (body.google_api_key, body.nvidia_api_key) if k and k != "__KEEP__"]
+    if new_keys and on_cloud_run():
+        raise HTTPException(
+            status_code=400,
+            detail="API keys can't be set from the app on this deployment. "
+                   "Store them in Secret Manager and attach them to the Cloud Run service.",
+        )
     existing = load_settings()
 
     # Resolve google key: use new value unless sentinel or empty → keep existing
@@ -1168,55 +1181,50 @@ async def update_ai_settings(body: AISettings):
         "google_api_key": google_key,
         "nvidia_api_key": nvidia_key,
     }
-    save_settings(settings)
+    try:
+        save_settings(settings)
+    except Exception as e:
+        logger.error(f"Saving AI settings failed: {e}")
+        raise HTTPException(status_code=503, detail="Couldn't save AI settings. Please try again.")
     return {"status": "ok", "settings": {"backend": body.backend, "model": body.model}}
 
 
-@app.post("/api/ai/log")
-async def log_query(body: QueryLogEntry):
+@app.post("/api/ai/log", dependencies=[Depends(rate_limit_log_writes)])
+def log_query(body: QueryLogEntry):
     """
     Called by the frontend after a query completes (and optionally after rating).
     Saves timing + rating data for model comparison.
     """
     from datetime import datetime, timezone
     entry = body.model_dump()
-    if not entry.get("timestamp"):
-        entry["timestamp"] = datetime.now(timezone.utc).isoformat()
+    # Always server time: entries are ordered by it, so clients mustn't be able to set it.
+    entry["timestamp"] = datetime.now(timezone.utc).isoformat()
     append_entry(entry)
     return {"status": "ok"}
 
 
-@app.patch("/api/ai/log/rating")
-async def update_rating(payload: dict):
+@app.patch("/api/ai/log/rating", dependencies=[Depends(rate_limit_log_writes)])
+def update_rating(payload: RatingUpdate):
     """
     Update the rating for the most recent entry matching the query + model.
     Simpler than keeping IDs — just re-append with rating filled in.
     """
     from datetime import datetime, timezone
-    entry = {
-        "query": payload.get("query", ""),
-        "model": payload.get("model", ""),
-        "rating": payload.get("rating"),
-        "analysis_type": payload.get("analysis_type"),
-        "metrics_used": payload.get("metrics_used", []),
-        "player_count": payload.get("player_count"),
-        "response_time_ms": payload.get("response_time_ms"),
-        "render_time_ms": payload.get("render_time_ms"),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "_type": "rating",
-    }
+    entry = payload.model_dump()
+    entry["timestamp"] = datetime.now(timezone.utc).isoformat()
+    entry["_type"] = "rating"
     append_entry(entry)
     return {"status": "ok"}
 
 
 @app.get("/api/ai/log/summary")
-async def query_log_summary():
+def query_log_summary():
     """Return per-model performance and rating summary."""
     return get_log_summary()
 
 
 @app.get("/api/ai/log")
-async def query_log_entries(limit: int = 50):
+def query_log_entries(limit: int = 50):
     """Return the most recent log entries (newest first)."""
     entries = read_entries()
     return {"entries": list(reversed(entries))[:limit], "total": len(entries)}
@@ -1231,7 +1239,7 @@ async def ai_interpret(body: AIQuery):
     if not body.query or not body.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    config = get_ai_client_config()
+    config = await asyncio.to_thread(get_ai_client_config)
     client = AIClient(backend=config["backend"], model=config["model"], api_key=config["api_key"])
 
     prompt = get_interpretation_prompt(body.query)
