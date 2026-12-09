@@ -9,21 +9,24 @@ const PlayerAdder = ({ allPlayers, selectedPlayers, onAdd }) => {
     const suggestions = useMemo(() => {
         if (!allPlayers) return [];
 
-        // 1. Exclude already selected
-        const selectedNames = new Set(selectedPlayers.map(p => p.player));
-        let candidates = allPlayers.filter(p => !selectedNames.has(p.player));
+        // 1. Exclude already selected (keyed by player_label so e.g. "Michael Jordan
+        // 1995-96" and "Michael Jordan 1997-98" are independently addable entries)
+        const selectedNames = new Set(selectedPlayers.map(p => p.player_label || p.player));
+        let candidates = allPlayers.filter(p => !selectedNames.has(p.player_label || p.player));
 
         // 2. Filter by Search
         if (searchTerm.length > 0) {
             candidates = candidates.filter(p =>
-                p.player.toLowerCase().includes(searchTerm.toLowerCase())
+                (p.player_label || p.player).toLowerCase().includes(searchTerm.toLowerCase())
             );
             // Sort by simple string match length/index (rudimentary relevance)
             candidates.sort((a, b) => {
-                const aIdx = a.player.toLowerCase().indexOf(searchTerm.toLowerCase());
-                const bIdx = b.player.toLowerCase().indexOf(searchTerm.toLowerCase());
+                const aKey = (a.player_label || a.player).toLowerCase();
+                const bKey = (b.player_label || b.player).toLowerCase();
+                const aIdx = aKey.indexOf(searchTerm.toLowerCase());
+                const bIdx = bKey.indexOf(searchTerm.toLowerCase());
                 if (aIdx !== bIdx) return aIdx - bIdx;
-                return a.player.localeCompare(b.player);
+                return aKey.localeCompare(bKey);
             });
             return candidates.slice(0, 8);
         }
@@ -101,7 +104,7 @@ const PlayerAdder = ({ allPlayers, selectedPlayers, onAdd }) => {
 
                         {suggestions.map((p) => (
                             <button
-                                key={p.player}
+                                key={p.player_label || p.player}
                                 onClick={() => {
                                     onAdd(p);
                                     setIsOpen(false);
@@ -110,7 +113,7 @@ const PlayerAdder = ({ allPlayers, selectedPlayers, onAdd }) => {
                                 className="w-full text-left px-3 py-2 rounded-lg hover:bg-white/10 flex justify-between items-center group transition-colors"
                             >
                                 <div>
-                                    <div className="text-xs font-bold text-slate-300 group-hover:text-white">{p.player}</div>
+                                    <div className="text-xs font-bold text-slate-300 group-hover:text-white">{p.player_label || p.player}</div>
                                     <div className="text-[9px] text-slate-600 font-bold uppercase tracking-widest">{p.team}</div>
                                 </div>
                                 <Plus size={12} className="opacity-0 group-hover:opacity-100 text-primary-400" />

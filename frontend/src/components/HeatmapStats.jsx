@@ -1,58 +1,6 @@
 import React, { useMemo, useRef, useEffect, useState } from 'react';
 import * as d3 from 'd3';
-
-const cleanLabel = (label) => {
-    if (!label) return '';
-    const upper = label.toUpperCase().replace('_PG', '').replace('_PER_36', '');
-
-    const mapping = {
-        'PTS': 'POINTS',
-        'AST': 'ASSISTS',
-        'TRB': 'REBOUNDS',
-        'STL': 'STEALS',
-        'BLK': 'BLOCKS',
-        'TOV': 'TURNOVERS',
-        'PF': 'FOULS',
-        'MP': 'MINUTES',
-        'GMSC': 'GAME SCORE',
-        'PLUS_MINUS': '+/-',
-        'TS_PCT': 'TRUE SHOOTING %',
-        'USG_PCT': 'USAGE %',
-        'FG_PCT': 'FG %',
-        'FG3_PCT': '3P %',
-        'FT_PCT': 'FT %',
-        'AST_PCT': 'ASSIST %',
-        'TRB_PCT': 'REBOUND %',
-        'STL_PCT': 'STEAL %',
-        'BLK_PCT': 'BLOCK %',
-        'TOV_PCT': 'TURNOVER %',
-        'EFG_PCT': 'EFG %',
-        'DARKO_LITE': 'DARKO',
-        'AST_TO_TOV': 'ASSIST TO TOV RATIO',
-        'WIN_PCT': 'WIN %',
-        'IMPACT_SHARE': 'IMPACT SHARE'
-    };
-
-    return mapping[upper] || upper.replace('_PCT', ' %').replace('_', ' ');
-};
-
-const formatStatValue = (key, val) => {
-    if (val === undefined || val === null) return '0';
-    const k = key.toLowerCase();
-
-    // decimal-based percentages (0.59 -> 59.6%)
-    const decimalStats = ['ts_pct', 'fg_pct', 'fg3_pct', 'ft_pct', 'efg_pct', 'win_pct', 'impact_share'];
-    if (decimalStats.some(s => k.includes(s))) {
-        return `${(val * 100).toFixed(1)}%`;
-    }
-
-    // index-based percentages (16.1 -> 16.1%)
-    if (k.endsWith('pct')) {
-        return `${val.toFixed(1)}%`;
-    }
-
-    return val.toFixed(1).replace('.0', '');
-};
+import { cleanLabel, formatStatValue, isBadStat, playerKey } from '../utils/statDisplay';
 
 const HeatmapStats = ({ players, selectedStats, allPlayersData }) => {
     const svgRef = useRef();
@@ -91,7 +39,7 @@ const HeatmapStats = ({ players, selectedStats, allPlayersData }) => {
         });
 
         let data = players.map(player => {
-            const playerStats = { name: player.player, originalPlayer: player };
+            const playerStats = { name: playerKey(player), originalPlayer: player };
             selectedStats.forEach(stat => {
                 const val = player[stat] !== undefined ? player[stat] : (player[stat.replace('_pg', '')] || 0);
 
@@ -151,12 +99,6 @@ const HeatmapStats = ({ players, selectedStats, allPlayersData }) => {
         const colorScale = d3.scaleSequential()
             .domain([0, 1])
             .interpolator(d3.interpolateRdYlGn);
-
-        const isBadStat = (stat) => {
-            const s = stat.toLowerCase();
-            if (s.includes('ast_to_tov')) return false; // Higher is better
-            return s.includes('tov') || s.includes('pf') || s.includes('missed') || s.includes('drtg');
-        };
 
         // Draw cells
         processedData.forEach((playerData) => {
@@ -263,7 +205,7 @@ const HeatmapStats = ({ players, selectedStats, allPlayersData }) => {
             .attr("cy", 0)
             .attr("r", 5)
             .attr("fill", (d, i) => {
-                const originalIndex = players.findIndex(p => p.player === d.name);
+                const originalIndex = players.indexOf(d.originalPlayer);
                 return radarColors[originalIndex % radarColors.length];
             })
             .style("filter", "drop-shadow(0 0 6px currentColor)")
@@ -285,44 +227,49 @@ const HeatmapStats = ({ players, selectedStats, allPlayersData }) => {
     }, [processedData, dimensions, selectedStats, sortBy, sortDir]);
 
     return (
-        <div ref={containerRef} className="w-full h-full relative overflow-auto custom-scrollbar bg-[#0f1115] rounded-xl">
-            <svg ref={svgRef} />
+        <div className="w-full h-full flex flex-col bg-[#0f1115] rounded-xl">
+            {/* Scrollable SVG area */}
+            <div ref={containerRef} className="flex-1 overflow-auto custom-scrollbar relative">
+                <svg ref={svgRef} />
 
-            {/* Tooltip */}
-            {hoveredCell && (
-                <div
-                    className="fixed pointer-events-none z-[100] bg-black/90 backdrop-blur-md border border-white/20 p-3 rounded-lg shadow-2xl transition-opacity duration-200"
-                    style={{
-                        left: hoveredCell.x + 15,
-                        top: hoveredCell.y - 40,
-                    }}
-                >
-                    <div className="text-[10px] font-bold text-slate-400 uppercase tracking-tighter mb-1">
-                        {hoveredCell.player} • {cleanLabel(hoveredCell.stat)}
-                    </div>
-                    <div className="flex items-end gap-2">
-                        <span className="text-xl font-black text-white leading-none">
-                            {formatStatValue(hoveredCell.stat, hoveredCell.val)}
-                        </span>
-                        <div className="flex flex-col">
-                            <span className={`text-[9px] font-bold ${(hoveredCell.percentile > 0.5) ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                {(hoveredCell.percentile * 100).toFixed(0)}th Percentile
+                {/* Tooltip */}
+                {hoveredCell && (
+                    <div
+                        className="fixed pointer-events-none z-[100] bg-black/90 backdrop-blur-md border border-white/20 p-3 rounded-lg shadow-2xl transition-opacity duration-200"
+                        style={{
+                            left: hoveredCell.x + 15,
+                            top: hoveredCell.y - 40,
+                        }}
+                    >
+                        <div className="text-[10px] font-bold text-slate-400 uppercase tracking-tighter mb-1">
+                            {hoveredCell.player} • {cleanLabel(hoveredCell.stat)}
+                        </div>
+                        <div className="flex items-end gap-2">
+                            <span className="text-xl font-black text-white leading-none">
+                                {formatStatValue(hoveredCell.stat, hoveredCell.val)}
                             </span>
+                            <div className="flex flex-col">
+                                <span className={`text-[9px] font-bold ${(hoveredCell.percentile > 0.5) ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {(hoveredCell.percentile * 100).toFixed(0)}th Percentile
+                                </span>
+                            </div>
                         </div>
                     </div>
-                </div>
-            )}
+                )}
+            </div>
 
-            {/* Legend Overlay */}
-            <div className="sticky bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-6 bg-[#1a1c21]/80 backdrop-blur-xl px-8 py-4 rounded-full border border-white/10 shadow-2xl z-50">
-                <div className="flex flex-col gap-1 items-center">
-                    <span className="text-[8px] text-rose-500 font-black uppercase tracking-[0.2em]">Weakness</span>
-                    <div className="w-48 h-2 rounded-full bg-gradient-to-r from-rose-500 via-yellow-500 to-emerald-500" />
-                    <span className="text-[8px] text-emerald-500 font-black uppercase tracking-[0.2em]">Strength</span>
-                </div>
-                <div className="w-px h-8 bg-white/10" />
-                <div className="text-[10px] text-slate-400 max-w-[120px] leading-tight font-medium italic">
-                    Click stat labels to sort players
+            {/* Legend — outside the scroll area so it's never clipped */}
+            <div className="flex-shrink-0 flex justify-center py-3">
+                <div className="flex items-center gap-6 bg-[#1a1c21]/80 backdrop-blur-xl px-8 py-3 rounded-full border border-white/10 shadow-2xl">
+                    <div className="flex flex-col gap-1 items-center">
+                        <span className="text-[8px] text-rose-500 font-black uppercase tracking-[0.2em]">Weakness</span>
+                        <div className="w-48 h-2 rounded-full bg-gradient-to-r from-rose-500 via-yellow-500 to-emerald-500" />
+                        <span className="text-[8px] text-emerald-500 font-black uppercase tracking-[0.2em]">Strength</span>
+                    </div>
+                    <div className="w-px h-8 bg-white/10" />
+                    <div className="text-[10px] text-slate-400 leading-tight font-medium italic whitespace-nowrap">
+                        Click stat labels to sort players
+                    </div>
                 </div>
             </div>
         </div>

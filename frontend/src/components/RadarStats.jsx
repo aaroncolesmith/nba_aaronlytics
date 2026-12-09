@@ -1,58 +1,6 @@
 import React, { useMemo } from 'react';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, Tooltip } from 'recharts';
-
-const cleanLabel = (label) => {
-    if (!label) return '';
-    const upper = label.toUpperCase().replace('_PG', '').replace('_PER_36', '');
-
-    const mapping = {
-        'PTS': 'POINTS',
-        'AST': 'ASSISTS',
-        'TRB': 'REBOUNDS',
-        'STL': 'STEALS',
-        'BLK': 'BLOCKS',
-        'TOV': 'TURNOVERS',
-        'PF': 'FOULS',
-        'MP': 'MINUTES',
-        'GMSC': 'GAME SCORE',
-        'PLUS_MINUS': '+/-',
-        'TS_PCT': 'TRUE SHOOTING %',
-        'USG_PCT': 'USAGE %',
-        'FG_PCT': 'FG %',
-        'FG3_PCT': '3P %',
-        'FT_PCT': 'FT %',
-        'AST_PCT': 'ASSIST %',
-        'TRB_PCT': 'REBOUND %',
-        'STL_PCT': 'STEAL %',
-        'BLK_PCT': 'BLOCK %',
-        'TOV_PCT': 'TURNOVER %',
-        'EFG_PCT': 'EFG %',
-        'DARKO_LITE': 'DARKO',
-        'AST_TO_TOV': 'ASSIST TO TOV RATIO',
-        'WIN_PCT': 'WIN %',
-        'IMPACT_SHARE': 'IMPACT SHARE'
-    };
-
-    return mapping[upper] || upper.replace('_PCT', ' %').replace('_', ' ');
-};
-
-const formatStatValue = (key, val) => {
-    if (val === undefined || val === null) return '0';
-    const k = key.toLowerCase();
-
-    // decimal-based percentages (0.59 -> 59.6%)
-    const decimalStats = ['ts_pct', 'fg_pct', 'fg3_pct', 'ft_pct', 'efg_pct', 'win_pct', 'impact_share'];
-    if (decimalStats.some(s => k.includes(s))) {
-        return `${(val * 100).toFixed(1)}%`;
-    }
-
-    // index-based percentages (16.1 -> 16.1%)
-    if (k.endsWith('pct')) {
-        return `${val.toFixed(1)}%`;
-    }
-
-    return val.toFixed(1).replace('.0', '');
-};
+import { cleanLabel, formatStatValue, playerKey } from '../utils/statDisplay';
 
 const CustomTooltip = ({ active, payload, label }) => {
     if (active && payload && payload.length) {
@@ -153,8 +101,8 @@ const RadarStats = ({ players, selectedStats, allPlayersData }) => {
                 />
                 {players.map((player, i) => (
                     <Radar
-                        key={player.player}
-                        name={player.player}
+                        key={playerKey(player)}
+                        name={playerKey(player)}
                         dataKey={`p_${i}`}
                         stroke={colors[i % colors.length]}
                         fill={colors[i % colors.length]}

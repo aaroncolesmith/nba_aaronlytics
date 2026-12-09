@@ -30,9 +30,11 @@ import PlayerAdder from './components/PlayerAdder';
 import HeatmapStats from './components/HeatmapStats';
 import AskAI from './components/AskAI';
 import AIPerformanceLog from './components/AIPerformanceLog';
+import { cleanLabel, playerKey } from './utils/statDisplay';
 
-const COUNTING_STATS = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'all_stat', 'missed_shots', 'stocks', 'wins'];
-const RATE_STATS = ['fg_pct', 'fg3_pct', 'ft_pct', 'ts_pct', 'usg_pct', 'bpm', 'gmsc', 'darko_lite', 'ortg', 'drtg', 'ast_pct', 'trb_pct', 'stl_pct', 'blk_pct', 'tov_pct', 'ast_to_tov', 'net_rtg', 'pts_per_shot', 'ft_rate', 'fg3a_rate', 'efg_pct', 'floor_pct', 'win_pct', 'impact_share'];
+// all_stat (PTS+TRB+AST) hidden for now - kept computed server-side, just not offered as a pickable stat
+const COUNTING_STATS = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'missed_shots', 'stocks', 'wins', 'win_shares', 'off_win_shares', 'def_win_shares'];
+const RATE_STATS = ['fg_pct', 'fg3_pct', 'ft_pct', 'ts_pct', 'usg_pct', 'bpm', 'gmsc', 'darko_lite', 'ortg', 'drtg', 'ast_pct', 'trb_pct', 'stl_pct', 'blk_pct', 'tov_pct', 'ast_to_tov', 'net_rtg', 'pts_per_shot', 'ft_rate', 'fg3a_rate', 'efg_pct', 'floor_pct', 'win_pct', 'impact_share', 'on_net_rtg', 'off_net_rtg', 'on_off_diff', 'pm_games_tracked', 'pts_cv', 'pts_home', 'pts_away', 'home_away_diff', 'pts_b2b', 'pts_rest', 'b2b_dropoff', 'pts_vs_strong_def', 'pts_vs_weak_def', 'opp_strength_diff'];
 
 const STAT_PRESETS = {
     'Shooting': ['pts', 'fg_pct', 'fg3_pct', 'ft_pct', 'ts_pct', 'efg_pct', 'pts_per_shot', 'ft_rate', 'fg3a_rate', 'floor_pct'],
@@ -40,14 +42,42 @@ const STAT_PRESETS = {
     'Defense': ['stl', 'blk', 'stocks', 'drtg', 'stl_pct', 'blk_pct', 'net_rtg'],
     'Rebounding': ['trb', 'trb_pct'],
     'Advanced': ['bpm', 'gmsc', 'darko_lite', 'net_rtg', 'usg_pct', 'impact_share'],
-    'Team Impact': ['wins', 'win_pct', 'plus_minus', 'impact_share', 'net_rtg'],
+    'Team Impact': ['wins', 'win_pct', 'plus_minus', 'impact_share', 'net_rtg', 'on_off_diff'],
+    'On/Off Impact': ['on_net_rtg', 'off_net_rtg', 'on_off_diff', 'plus_minus', 'pm_games_tracked'],
+    'Consistency': ['pts_cv', 'pts', 'darko_lite'],
+    'Home/Road Split': ['pts_home', 'pts_away', 'home_away_diff'],
+    'Rest Split': ['pts_b2b', 'pts_rest', 'b2b_dropoff'],
+    'Opponent Strength': ['pts_vs_strong_def', 'pts_vs_weak_def', 'opp_strength_diff'],
+    'Win Shares': ['win_shares', 'off_win_shares', 'def_win_shares'],
     'Vintage': ['pts', 'ast', 'trb', 'fg_pct', 'ft_pct'],
     '70s Era': ['pts', 'ast', 'trb', 'fg_pct', 'ft_pct', 'stl', 'blk']
 };
 
+const COLLEGE_STATS_LIST = [
+    'pts_pg', 'trb_pg', 'orb_pg', 'drb_pg', 'ast_pg',
+    'stl_pg', 'blk_pg', 'tov_pg', 'mpg',
+    'ortg', 'drtg', 'usg_pct', 'efg_pct', 'ts_pct',
+    'orb_pct', 'drb_pct', 'ast_pct', 'tov_pct',
+    'blk_pct', 'stl_pct', 'ft_pct', 'fg3_pct', 'ft_rate',
+    'bpm', 'obpm', 'dbpm', 'prpg',
+];
+
+const COLLEGE_STAT_PRESETS = {
+    'Shooting': ['pts_pg', 'efg_pct', 'ts_pct', 'fg3_pct', 'ft_pct', 'ft_rate'],
+    'Playmaking': ['ast_pg', 'ast_pct', 'tov_pg', 'tov_pct', 'usg_pct'],
+    'Defense': ['stl_pg', 'blk_pg', 'stl_pct', 'blk_pct', 'drtg', 'dbpm'],
+    'Rebounding': ['trb_pg', 'orb_pg', 'drb_pg', 'orb_pct', 'drb_pct'],
+    'Advanced': ['bpm', 'obpm', 'dbpm', 'ortg', 'drtg', 'usg_pct', 'efg_pct', 'ts_pct'],
+};
+
 const App = () => {
-    const [view, setView] = useState('dashboard'); // dashboard, game, custom
+    const [view, setView] = useState('dashboard'); // dashboard, game, custom, college
     const [loading, setLoading] = useState(false);
+    const [collegeSeasons, setCollegeSeasons] = useState([]);
+    const [collegeSeason, setCollegeSeason] = useState(2026);
+    const [collegeData, setCollegeData] = useState(null);
+    const [collegeLoading, setCollegeLoading] = useState(false);
+    const [selectedCollegeStats, setSelectedCollegeStats] = useState([]);
     const [games, setGames] = useState([]);
     const [analysisData, setAnalysisData] = useState(null);
     const [selectedGame, setSelectedGame] = useState(null);
@@ -68,11 +98,9 @@ const App = () => {
     // URL Sync Refs
     const isUrlInitialized = useRef(false);
     const pendingGameId = useRef(null);
-    const pendingAnalysis = useRef(false);
     const pendingPlayers = useRef([]);
     const pendingComparePlayer = useRef(null);
     const ignoreStatsReset = useRef(false);
-    const shouldAutoAnalyzeCompare = useRef(false);
 
     // Aggregation Settings
     const [aggregationMode, setAggregationMode] = useState('per_game'); // totals, per_game, per_36 
@@ -121,6 +149,12 @@ const App = () => {
     const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
     const [minMinutesPct, setMinMinutesPct] = useState(100);
 
+    // Player-season comparison params
+    const [populationMode, setPopulationMode] = useState('date_range'); // 'date_range' | 'seasons'
+    const [selectedSeasons, setSelectedSeasons] = useState([]);
+    const [aggregateBy, setAggregateBy] = useState('player'); // 'player' | 'player_season'
+    const [availableSeasons, setAvailableSeasons] = useState([]);
+
     // Player Compare params
     const [playerSearch, setPlayerSearch] = useState('');
 
@@ -136,6 +170,10 @@ const App = () => {
     const [activeBarChartTab, setActiveBarChartTab] = useState(null);
     const [resultTab, setResultTab] = useState('scatter'); // scatter, profile, distribution
     const [profileVizMode, setProfileVizMode] = useState('radial'); // radial, heatmap
+    // Shared by both radial and heatmap views (switching between them must not change this -
+    // they used to be two independent state vars with different defaults, which made
+    // switching Radial<->Heatmap look like it was also flipping this toggle)
+    const [fingerprintScaleMode, setFingerprintScaleMode] = useState('selected'); // selected, dataset
     const [requireAllStats, setRequireAllStats] = useState(false);
     const [statDefinitions, setStatDefinitions] = useState({});
     const [pinnedTooltipStats, setPinnedTooltipStats] = useState(['pts', 'trb']); // Stats always shown in tooltips
@@ -158,6 +196,58 @@ const App = () => {
     useEffect(() => {
         fetchLatestGames();
     }, [date]);
+
+    useEffect(() => {
+        const fetchCollegeSeasons = async () => {
+            try {
+                const res = await axios.get('/api/college/seasons');
+                setCollegeSeasons(res.data.seasons || []);
+                if (res.data.seasons?.length > 0 && !collegeSeason) {
+                    setCollegeSeason(res.data.seasons[res.data.seasons.length - 1].season);
+                }
+            } catch (err) {
+                console.error("Error fetching college seasons:", err);
+            }
+        };
+        fetchCollegeSeasons();
+    }, []);
+
+    useEffect(() => {
+        const fetchSeasons = async () => {
+            try {
+                const res = await axios.get('/api/seasons');
+                setAvailableSeasons(res.data.seasons || []);
+            } catch (err) {
+                console.error("Error fetching seasons:", err);
+            }
+        };
+        fetchSeasons();
+    }, []);
+
+    const fetchCollegeData = async (season, stats) => {
+        setCollegeLoading(true);
+        setCollegeData(null);
+        try {
+            const statsParam = (stats || selectedCollegeStats).length > 0
+                ? `&stats=${(stats || selectedCollegeStats).join(',')}`
+                : '';
+            const res = await axios.get(`/api/college/analyze?season=${season}${statsParam}`);
+            setCollegeData(res.data);
+            setResultTab('scatter');
+            // Reset radar/profile stats to college-appropriate defaults on every load
+            if (res.data.available_stats?.length > 0) {
+                setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+            }
+            // Merge college stat definitions into the shared lookup so StatButton tooltips work
+            if (res.data.stat_definitions) {
+                setStatDefinitions(prev => ({ ...prev, ...res.data.stat_definitions }));
+            }
+        } catch (err) {
+            console.error("Error fetching college data:", err);
+        } finally {
+            setCollegeLoading(false);
+        }
+    };
 
     useEffect(() => {
         // Initialize bar chart tab to first stat when analysis data loads
@@ -196,6 +286,7 @@ const App = () => {
             } else {
                 setAnalysisData(res.data);
                 setSelectedPlayers([]);
+                setResultTab('scatter');
                 if (res.data.available_stats) {
                     setSelectedRadarStats(res.data.available_stats.slice(0, 5));
                 }
@@ -213,20 +304,25 @@ const App = () => {
         setPcaZoomState(null);
         try {
             const statsParam = selectedPcaStats.join(',');
-            const res = await axios.get(`/api/analyze`, {
-                params: {
-                    start_date: startDate,
-                    end_date: endDate,
-                    min_minutes_pct: minMinutesPcaPct,
-                    stats: statsParam
-                }
-            });
+            const params = {
+                min_minutes_pct: minMinutesPcaPct,
+                stats: statsParam,
+                aggregate_by: aggregateBy
+            };
+            if (populationMode === 'seasons') {
+                params.seasons = selectedSeasons.join(',');
+            } else {
+                params.start_date = startDate;
+                params.end_date = endDate;
+            }
+            const res = await axios.get(`/api/analyze`, { params });
             if (res.data.error) {
                 console.error("Custom analysis error:", res.data.error);
                 setAnalysisData(null);
             } else {
                 setAnalysisData(res.data);
                 setSelectedPlayers([]);
+                setResultTab('scatter');
                 if (res.data.available_stats) {
                     setSelectedRadarStats(res.data.available_stats.slice(0, 5));
                 }
@@ -242,23 +338,35 @@ const App = () => {
         }
     };
 
+    // Switching nav tabs must never show stale results from a previous view/run - every
+    // view requires its own explicit Submit click.
+    const goToView = (newView) => {
+        setView(newView);
+        setSelectedPlayers([]);
+        setAnalysisData(null);
+        setCompareData(null);
+        setCollegeData(null);
+        setResultTab('scatter');
+    };
+
     const handlePlayerSelect = (player) => {
         if (!player) {
             setSelectedPlayers([]);
             return;
         }
+        const key = playerKey(player);
         setSelectedPlayers(prev => {
-            const exists = prev.find(p => p.player === player.player);
+            const exists = prev.find(p => playerKey(p) === key);
             if (exists) {
-                return prev.filter(p => p.player !== player.player);
+                return prev.filter(p => playerKey(p) !== key);
             } else {
                 return [...prev, player];
             }
         });
     };
 
-    const removePlayer = (playerName) => {
-        setSelectedPlayers(prev => prev.filter(p => p.player !== playerName));
+    const removePlayer = (key) => {
+        setSelectedPlayers(prev => prev.filter(p => playerKey(p) !== key));
     };
 
     const clearSelection = () => {
@@ -381,6 +489,7 @@ const App = () => {
                 setCompareData(null);
             } else {
                 setCompareData(res.data);
+                setResultTab('scatter');
 
                 // Initialize selected players with target and comparisons for immediate visualization
                 const allPlayers = res.data.players;
@@ -405,47 +514,6 @@ const App = () => {
         } finally {
             setCompareLoading(false);
         }
-    };
-
-    const cleanLabel = (label) => {
-        if (!label) return '';
-        const upper = label.toUpperCase().replace('_PG', '').replace('_PER_36', '');
-
-        const mapping = {
-            'PTS': 'POINTS',
-            'AST': 'ASSISTS',
-            'TRB': 'REBOUNDS',
-            'STL': 'STEALS',
-            'BLK': 'BLOCKS',
-            'TOV': 'TURNOVERS',
-            'PF': 'FOULS',
-            'MP': 'MINUTES',
-            'GMSC': 'GAME SCORE',
-            'PLUS_MINUS': '+/-',
-            'TS_PCT': 'TRUE SHOOTING %',
-            'USG_PCT': 'USAGE %',
-            'FG_PCT': 'FG %',
-            'FG3_PCT': '3P %',
-            'FT_PCT': 'FT %',
-            'AST_PCT': 'ASSIST %',
-            'TRB_PCT': 'REBOUND %',
-            'STL_PCT': 'STEAL %',
-            'BLK_PCT': 'BLOCK %',
-            'TOV_PCT': 'TURNOVER %',
-            'EFG_PCT': 'EFG %',
-            'DARKO_LITE': 'DARKO',
-            'AST_TO_TOV': 'ASSIST TO TOV RATIO',
-            'STOCKS': 'STOCKS',
-            'NET_RTG': 'NET RATING',
-            'PTS_PER_SHOT': 'PTS/SHOT',
-            'FT_RATE': 'FT RATE',
-            'FG3A_RATE': '3PT RATE',
-            'FLOOR_PCT': 'FLOOR %',
-            'WIN_PCT': 'WIN %',
-            'IMPACT_SHARE': 'IMPACT SHARE'
-        };
-
-        return mapping[upper] || upper.replace('_PCT', ' %').replace('_', ' ');
     };
 
     // Get the base stat key (without suffixes) for looking up definitions
@@ -509,12 +577,18 @@ const App = () => {
         const urlStartDate = params.get('start_date');
         const urlEndDate = params.get('end_date');
         const urlMinMins = params.get('min_mins');
+        const urlAggBy = params.get('agg_by');
+        const urlSeasons = params.get('seasons');
         const urlComparePlayer = params.get('compare_player');
         const urlExcDecades = params.get('exc_decades');
         const urlPlayers = params.get('players');
+        const urlCollegeSeason = params.get('college_season');
+        const urlCollegeStats = params.get('college_stats');
 
         // Batch updates
         if (urlView) setView(urlView);
+        if (urlCollegeSeason) setCollegeSeason(urlCollegeSeason === 'all' ? 'all' : Number(urlCollegeSeason));
+        if (urlCollegeStats) setSelectedCollegeStats(urlCollegeStats.split(','));
 
         // Handle Agg Mode & Stats preventing overwrite
         if (urlAggMode) {
@@ -532,52 +606,38 @@ const App = () => {
         if (urlMinMins) setMinMinutesPcaPct(Number(urlMinMins));
         if (urlExcDecades) setExcludedDecades(urlExcDecades.split(',').map(Number));
 
-        // Triggers and Pending States
+        if (urlAggBy) setAggregateBy(urlAggBy);
+        if (urlSeasons) {
+            setPopulationMode('seasons');
+            setSelectedSeasons(urlSeasons.split(',').map(Number));
+        }
+
+        // Triggers and Pending States - these restore form inputs (selected game, selected
+        // compare player) from the URL on load, but deliberately do NOT auto-run any
+        // analysis. Every view requires an explicit Submit click, even when arriving via a
+        // shared/reloaded URL that already has a full set of params.
         if (urlDate) setDate(urlDate);
         if (urlGameId) pendingGameId.current = urlGameId;
         if (urlPlayers) pendingPlayers.current = urlPlayers.split(',');
 
-        if (urlView === 'custom' && urlStartDate && urlEndDate) {
-            pendingAnalysis.current = true;
-        }
-
         if (urlView === 'compare' && urlComparePlayer) {
             pendingComparePlayer.current = urlComparePlayer;
-            shouldAutoAnalyzeCompare.current = true;
         }
 
         isUrlInitialized.current = true;
     }, []);
 
-    // 2. Pending Game Select
+    // 2. Pending Game Select - restores the game dropdown's selection from the URL only;
+    // does not fetch/run the analysis (see note above)
     useEffect(() => {
         if (pendingGameId.current && games.length > 0) {
             const game = games.find(g => g.game_id === pendingGameId.current);
-            if (game) {
-                if (selectedGame?.game_id !== game.game_id) {
-                    setSelectedGame(game);
-                    handleGameSelect(game.game_id).then(() => {
-                        pendingGameId.current = null;
-                    });
-                } else if (!analysisData) {
-                    handleGameSelect(game.game_id).then(() => {
-                        pendingGameId.current = null;
-                    });
-                } else {
-                    pendingGameId.current = null;
-                }
+            if (game && selectedGame?.game_id !== game.game_id) {
+                setSelectedGame(game);
             }
+            pendingGameId.current = null;
         }
     }, [games]);
-
-    // 3. Pending Custom Analysis
-    useEffect(() => {
-        if (pendingAnalysis.current && view === 'custom' && !loading && !analysisData) {
-            handleCustomAnalyze().then(() => {
-                pendingAnalysis.current = false;
-            });
-        }
-    }, [view, startDate, endDate, loading, analysisData]);
 
     // 4. Pending Compare Player Hydration
     useEffect(() => {
@@ -602,23 +662,14 @@ const App = () => {
         }
     }, [view]);
 
-    // 5. Compare Auto-Analyze
-    useEffect(() => {
-        if (shouldAutoAnalyzeCompare.current && selectedComparePlayer && !compareData && !compareLoading) {
-            handleCompareAnalyze().then(() => {
-                shouldAutoAnalyzeCompare.current = false;
-            });
-        }
-    }, [selectedComparePlayer, compareData, compareLoading]);
-
     // 6. Pending Player Selection
     useEffect(() => {
         if (pendingPlayers.current.length > 0 && analysisData?.players) {
-            const playersToSelect = analysisData.players.filter(p => pendingPlayers.current.includes(p.player));
+            const playersToSelect = analysisData.players.filter(p => pendingPlayers.current.includes(playerKey(p)));
             if (playersToSelect.length > 0) {
                 // Determine if we need to update
-                const currentNames = selectedPlayers.map(p => p.player).sort().join(',');
-                const newNames = playersToSelect.map(p => p.player).sort().join(',');
+                const currentNames = selectedPlayers.map(playerKey).sort().join(',');
+                const newNames = playersToSelect.map(playerKey).sort().join(',');
                 if (currentNames !== newNames) {
                     setSelectedPlayers(playersToSelect);
                 }
@@ -638,12 +689,20 @@ const App = () => {
             if (date) params.set('date', date);
             if (selectedGame) params.set('game_id', selectedGame.game_id);
         } else if (view === 'custom') {
-            if (startDate) params.set('start_date', startDate);
-            if (endDate) params.set('end_date', endDate);
+            if (aggregateBy !== 'player') params.set('agg_by', aggregateBy);
+            if (populationMode === 'seasons') {
+                if (selectedSeasons.length > 0) params.set('seasons', selectedSeasons.join(','));
+            } else {
+                if (startDate) params.set('start_date', startDate);
+                if (endDate) params.set('end_date', endDate);
+            }
             if (minMinutesPcaPct !== 100) params.set('min_mins', minMinutesPcaPct);
         } else if (view === 'compare') {
             if (selectedComparePlayer) params.set('compare_player', selectedComparePlayer.player);
             if (excludedDecades.length > 0) params.set('exc_decades', excludedDecades.join(','));
+        } else if (view === 'college') {
+            if (collegeSeason) params.set('college_season', collegeSeason);
+            if (selectedCollegeStats.length > 0) params.set('college_stats', selectedCollegeStats.join(','));
         }
 
         if (aggregationMode !== 'per_game') params.set('agg_mode', aggregationMode);
@@ -654,13 +713,13 @@ const App = () => {
         if (profileVizMode !== 'radial') params.set('viz_mode', profileVizMode);
 
         if (selectedPlayers.length > 0) {
-            params.set('players', selectedPlayers.map(p => p.player).join(','));
+            params.set('players', selectedPlayers.map(playerKey).join(','));
         }
 
         const newUrl = `${window.location.pathname}?${params.toString()}`;
         window.history.replaceState({}, '', newUrl);
 
-    }, [view, date, selectedGame, aggregationMode, selectedPcaStats, selectedRadarStats, resultTab, profileVizMode, selectedPlayers, startDate, endDate, minMinutesPcaPct, selectedComparePlayer, excludedDecades]);
+    }, [view, date, selectedGame, aggregationMode, selectedPcaStats, selectedRadarStats, resultTab, profileVizMode, selectedPlayers, startDate, endDate, minMinutesPcaPct, selectedComparePlayer, excludedDecades, aggregateBy, populationMode, selectedSeasons]);
     // --- End URL Sync ---
 
     return (
@@ -680,7 +739,7 @@ const App = () => {
                         {/* Navigation Tabs */}
                         <div className="flex gap-2">
                             <button
-                                onClick={() => { setView('game'); setSelectedPlayers([]); }}
+                                onClick={() => goToView('game')}
                                 className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'game' || view === 'dashboard'
                                     ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
                                     : 'text-slate-400 hover:text-white hover:bg-white/5'
@@ -689,7 +748,7 @@ const App = () => {
                                 Single Game
                             </button>
                             <button
-                                onClick={() => { setView('custom'); setSelectedPlayers([]); }}
+                                onClick={() => goToView('custom')}
                                 className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'custom'
                                     ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
                                     : 'text-slate-400 hover:text-white hover:bg-white/5'
@@ -698,7 +757,7 @@ const App = () => {
                                 Date Range
                             </button>
                             <button
-                                onClick={() => { setView('compare'); setSelectedPlayers([]); }}
+                                onClick={() => goToView('compare')}
                                 className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'compare'
                                     ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
                                     : 'text-slate-400 hover:text-white hover:bg-white/5'
@@ -706,10 +765,19 @@ const App = () => {
                             >
                                 Player Compare
                             </button>
+                            <button
+                                onClick={() => goToView('college')}
+                                className={`px-6 py-2.5 rounded-xl font-bold transition-all ${view === 'college'
+                                    ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                    }`}
+                            >
+                                College Stats
+                            </button>
                             <div className="h-6 w-px bg-white/10 mx-1"></div>
                             {/* Ask AI Tab */}
                             <button
-                                onClick={() => { setView('ask'); setSelectedPlayers([]); }}
+                                onClick={() => goToView('ask')}
                                 className={`px-5 py-2.5 rounded-xl font-bold transition-all flex items-center gap-2 ${view === 'ask'
                                     ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/25'
                                     : 'text-indigo-400 hover:text-indigo-300 hover:bg-indigo-500/10 border border-indigo-500/20'
@@ -719,7 +787,7 @@ const App = () => {
                                 Ask AI
                             </button>
                             <button
-                                onClick={() => { setView('perf'); setSelectedPlayers([]); }}
+                                onClick={() => goToView('perf')}
                                 className={`px-5 py-2.5 rounded-xl font-bold transition-all flex items-center gap-2 ${view === 'perf'
                                     ? 'bg-violet-600 text-white shadow-lg shadow-violet-500/25'
                                     : 'text-violet-400 hover:text-violet-300 hover:bg-violet-500/10 border border-violet-500/20'
@@ -885,6 +953,8 @@ const App = () => {
                                         setResultTab={setResultTab}
                                         profileVizMode={profileVizMode}
                                         setProfileVizMode={setProfileVizMode}
+                                        fingerprintScaleMode={fingerprintScaleMode}
+                                        setFingerprintScaleMode={setFingerprintScaleMode}
                                         pcaZoomState={pcaZoomState}
                                         setPcaZoomState={setPcaZoomState}
                                         pinnedTooltipStats={pinnedTooltipStats}
@@ -899,6 +969,66 @@ const App = () => {
                                 <div className="glass-card p-8 rounded-2xl border border-white/5">
                                     <h2 className="text-2xl font-bold text-white mb-6">Date Range Visualization</h2>
 
+                                    {/* Population Mode: continuous date range vs. a discrete set of seasons */}
+                                    <div className="flex items-center gap-4 mb-6">
+                                        <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Population:</span>
+                                        <div className="flex gap-2 p-1 bg-white/5 rounded-xl border border-white/10">
+                                            {[
+                                                { key: 'date_range', label: 'Date Range' },
+                                                { key: 'seasons', label: 'Specific Seasons' },
+                                            ].map(opt => (
+                                                <button
+                                                    key={opt.key}
+                                                    onClick={() => setPopulationMode(opt.key)}
+                                                    className={`px-4 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${populationMode === opt.key
+                                                        ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                                        : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                                        }`}
+                                                >
+                                                    {opt.label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </div>
+
+                                    {populationMode === 'seasons' ? (
+                                        <div className="mb-8 space-y-3">
+                                            <div className="flex items-center justify-between">
+                                                <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">
+                                                    Select Seasons {selectedSeasons.length > 0 && `(${selectedSeasons.length} selected)`}
+                                                </label>
+                                                {selectedSeasons.length > 0 && (
+                                                    <button
+                                                        onClick={() => setSelectedSeasons([])}
+                                                        className="text-[10px] font-bold text-white/20 hover:text-white/40 transition-colors uppercase tracking-widest"
+                                                    >
+                                                        Clear
+                                                    </button>
+                                                )}
+                                            </div>
+                                            <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto custom-scrollbar p-1">
+                                                {availableSeasons.map(season => {
+                                                    const label = `${(season - 1).toString().slice(-2)}-${season.toString().slice(-2)}`;
+                                                    const isSelected = selectedSeasons.includes(season);
+                                                    return (
+                                                        <button
+                                                            key={season}
+                                                            onClick={() => setSelectedSeasons(prev =>
+                                                                isSelected ? prev.filter(s => s !== season) : [...prev, season]
+                                                            )}
+                                                            className={`px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${isSelected
+                                                                ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                                                : 'bg-white/5 text-slate-500 hover:bg-white/10 hover:text-slate-300'
+                                                                }`}
+                                                        >
+                                                            {label}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        </div>
+                                    ) : (
+                                    <>
                                     {/* Preset Date Ranges */}
                                     <div className="mb-8 space-y-4">
                                         {/* Quick Date Ranges Row */}
@@ -1069,8 +1199,30 @@ const App = () => {
                                             />
                                         </div>
                                     </div>
+                                    </>
+                                    )}
 
                                     <div className="flex gap-8 mb-8">
+                                        <div className="flex-[0.2] space-y-3">
+                                            <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">Aggregate By</label>
+                                            <div className="flex gap-2 p-1 bg-white/5 rounded-xl border border-white/10">
+                                                {[
+                                                    { key: 'player', label: 'Player' },
+                                                    { key: 'player_season', label: 'Player-Season' },
+                                                ].map(opt => (
+                                                    <button
+                                                        key={opt.key}
+                                                        onClick={() => setAggregateBy(opt.key)}
+                                                        className={`flex-1 px-2 py-3 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all ${aggregateBy === opt.key
+                                                            ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                                            : 'text-slate-400 hover:text-white hover:bg-white/5'
+                                                            }`}
+                                                    >
+                                                        {opt.label}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </div>
                                         <div className="flex-[0.2] space-y-3">
                                             <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">Aggregation Mode</label>
                                             <select
@@ -1163,6 +1315,8 @@ const App = () => {
                                         setResultTab={setResultTab}
                                         profileVizMode={profileVizMode}
                                         setProfileVizMode={setProfileVizMode}
+                                        fingerprintScaleMode={fingerprintScaleMode}
+                                        setFingerprintScaleMode={setFingerprintScaleMode}
                                         pcaZoomState={pcaZoomState}
                                         setPcaZoomState={setPcaZoomState}
                                         pinnedTooltipStats={pinnedTooltipStats}
@@ -1371,6 +1525,8 @@ const App = () => {
                                         setResultTab={setResultTab}
                                         profileVizMode={profileVizMode}
                                         setProfileVizMode={setProfileVizMode}
+                                        fingerprintScaleMode={fingerprintScaleMode}
+                                        setFingerprintScaleMode={setFingerprintScaleMode}
                                         pcaZoomState={pcaZoomState}
                                         setPcaZoomState={setPcaZoomState}
                                         pinnedTooltipStats={pinnedTooltipStats}
@@ -1380,10 +1536,138 @@ const App = () => {
                                     />
                                 )}
                             </motion.div>
+                        ) : view === 'college' ? (
+                            <motion.div key="college-view" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }} className="space-y-8">
+                                <div className="glass-card p-8 rounded-2xl border border-white/5">
+                                    <h2 className="text-2xl font-bold text-white mb-6">College Stats Visualization</h2>
+
+                                    <div className="flex gap-8 mb-8">
+                                        {/* Left column: Season */}
+                                        <div className="flex-[0.2] space-y-3">
+                                            <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">Season</label>
+                                            <select
+                                                value={collegeSeason}
+                                                onChange={(e) => {
+                                                    const s = e.target.value === 'all' ? 'all' : Number(e.target.value);
+                                                    setCollegeSeason(s);
+                                                    setCollegeData(null);
+                                                    setSelectedCollegeStats([]);
+                                                }}
+                                                className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 outline-none focus:border-primary-500/50 transition-all text-white text-xs font-medium"
+                                            >
+                                                <option value="all">All Seasons</option>
+                                                {collegeSeasons.map(s => (
+                                                    <option key={s.season} value={s.season}>
+                                                        {s.season} — {s.anchor_count} players
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+
+                                        {/* Center column: Stat selector */}
+                                        <div className="flex-[0.6] space-y-3">
+                                            <div className="flex flex-col gap-2 mb-4 px-1">
+                                                <div className="flex justify-between items-center">
+                                                    <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">Analysis Statistics</label>
+                                                    <div className="flex gap-4">
+                                                        <button onClick={() => setSelectedCollegeStats([])} className="text-[10px] font-bold text-primary-400 hover:text-primary-300 transition-colors uppercase tracking-widest">Select All</button>
+                                                        <button onClick={() => setSelectedCollegeStats(COLLEGE_STATS_LIST.slice(0, 2))} className="text-[10px] font-bold text-white/20 hover:text-white/40 transition-colors uppercase tracking-widest">Select None</button>
+                                                    </div>
+                                                </div>
+                                                {/* Presets */}
+                                                <div className="flex flex-wrap gap-2 pt-2 border-t border-white/5">
+                                                    {Object.entries(COLLEGE_STAT_PRESETS).map(([name, stats]) => (
+                                                        <button
+                                                            key={name}
+                                                            onClick={() => setSelectedCollegeStats(stats)}
+                                                            className="px-2 py-1 bg-white/5 hover:bg-primary-500/20 hover:text-primary-400 border border-white/10 rounded-lg text-[9px] font-bold uppercase tracking-wider transition-all"
+                                                        >
+                                                            {name}
+                                                        </button>
+                                                    ))}
+                                                </div>
+                                            </div>
+                                            <div className="flex flex-wrap gap-2">
+                                                {COLLEGE_STATS_LIST.map(stat => (
+                                                    <StatButton
+                                                        key={stat}
+                                                        stat={stat}
+                                                        isSelected={selectedCollegeStats.length === 0 || selectedCollegeStats.includes(stat)}
+                                                        onClick={() => {
+                                                            const current = selectedCollegeStats.length === 0 ? COLLEGE_STATS_LIST : selectedCollegeStats;
+                                                            const next = current.includes(stat)
+                                                                ? current.filter(s => s !== stat)
+                                                                : [...current, stat];
+                                                            if (next.length >= 2) setSelectedCollegeStats(next);
+                                                        }}
+                                                    />
+                                                ))}
+                                            </div>
+                                        </div>
+
+                                        {/* Right column: Info */}
+                                        <div className="flex-[0.2] space-y-3">
+                                            <label className="text-[10px] font-bold text-slate-500 uppercase tracking-widest leading-none">Analysis Info</label>
+                                            {collegeData && !collegeLoading ? (
+                                                <div className="space-y-2 text-xs text-slate-400">
+                                                    <>
+                                                        <div><span className="text-white font-bold">{collegeData.players?.filter(p => p.is_anchor).length}</span> top players</div>
+                                                        <div><span className="text-white font-bold">{collegeData.players?.filter(p => !p.is_anchor).length}</span> historical comps</div>
+                                                        {collegeSeason === 'all' && <div>across <span className="text-white font-bold">{collegeData.season_count}</span> seasons</div>}
+                                                    </>
+                                                    <div>PCA explains <span className="text-white font-bold">{collegeData.explained_variance ? Math.round((collegeData.explained_variance[0] + collegeData.explained_variance[1]) * 100) : '—'}%</span> of variance</div>
+                                                </div>
+                                            ) : (
+                                                <div className="text-xs text-slate-600 italic">Run analysis to see stats.</div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    <button
+                                        onClick={() => fetchCollegeData(collegeSeason, selectedCollegeStats)}
+                                        disabled={collegeLoading}
+                                        className="w-full bg-primary-500 hover:bg-primary-600 px-8 py-3 rounded-xl text-white font-bold transition-all disabled:opacity-50 shadow-lg shadow-primary-500/20 active:scale-95"
+                                    >
+                                        {collegeLoading ? 'Processing...' : 'Analyze'}
+                                    </button>
+                                </div>
+
+                                {collegeData && !collegeLoading && (
+                                    <AnalysisResults
+                                        analysisData={collegeData}
+                                        selectedPlayers={selectedPlayers}
+                                        handlePlayerSelect={handlePlayerSelect}
+                                        selectedRadarStats={selectedRadarStats}
+                                        toggleRadarStat={toggleRadarStat}
+                                        setSelectedRadarStats={setSelectedRadarStats}
+                                        showStatEditor={showStatEditor}
+                                        setShowStatEditor={setShowStatEditor}
+                                        setSelectedPlayers={setSelectedPlayers}
+                                        cleanLabel={cleanLabel}
+                                        activeBarChartTab={activeBarChartTab}
+                                        setActiveBarChartTab={setActiveBarChartTab}
+                                        resultTab={resultTab}
+                                        setResultTab={setResultTab}
+                                        profileVizMode={profileVizMode}
+                                        setProfileVizMode={setProfileVizMode}
+                                        fingerprintScaleMode={fingerprintScaleMode}
+                                        setFingerprintScaleMode={setFingerprintScaleMode}
+                                        pcaZoomState={pcaZoomState}
+                                        setPcaZoomState={setPcaZoomState}
+                                        pinnedTooltipStats={pinnedTooltipStats}
+                                        setPinnedTooltipStats={setPinnedTooltipStats}
+                                        statDefinitions={collegeData.stat_definitions || statDefinitions}
+                                        availableStats={collegeData.available_stats || []}
+                                    />
+                                )}
+                            </motion.div>
                         ) : null}
                     </AnimatePresence>
                 </div>
             </main>
+            <footer className="text-center py-2 text-[10px] text-slate-700 font-medium tracking-widest select-none">
+                v0.8.26
+            </footer>
         </div>
     );
 };
@@ -1405,6 +1689,8 @@ const AnalysisResults = ({
     setResultTab,
     profileVizMode,
     setProfileVizMode,
+    fingerprintScaleMode,
+    setFingerprintScaleMode,
     pcaZoomState,
     setPcaZoomState,
     pinnedTooltipStats,
@@ -1503,7 +1789,7 @@ const AnalysisResults = ({
                                     loadings={analysisData.loadings}
                                     globalTopDriver={analysisData.global_top_driver}
                                     onPlayerSelect={handlePlayerSelect}
-                                    selectedPlayerNames={selectedPlayers.map(p => p.player)}
+                                    selectedPlayerNames={selectedPlayers.map(playerKey)}
                                     comparisonMode={!!analysisData.target_player}
                                     targetPlayer={analysisData.target_player}
                                     comparisonPlayers={analysisData.comparison_players}
@@ -1544,6 +1830,24 @@ const AnalysisResults = ({
                                                 </button>
                                             ))}
                                         </div>
+                                        <div className="flex gap-1 p-1 bg-black/20 rounded-xl border border-white/5">
+                                            {[
+                                                { id: 'selected', label: 'Selected' },
+                                                { id: 'dataset', label: 'League' },
+                                            ].map(opt => (
+                                                <button
+                                                    key={opt.id}
+                                                    onClick={() => setFingerprintScaleMode(opt.id)}
+                                                    title="Scale colors/axes relative to just the selected players, or the whole loaded dataset"
+                                                    className={`px-2.5 py-1.5 rounded-lg text-[9px] font-bold uppercase tracking-tight transition-all ${fingerprintScaleMode === opt.id
+                                                        ? 'bg-primary-500 text-white shadow-lg shadow-primary-500/20'
+                                                        : 'text-slate-500 hover:text-slate-300'
+                                                        }`}
+                                                >
+                                                    {opt.label}
+                                                </button>
+                                            ))}
+                                        </div>
                                     </div>
                                     <div className="flex gap-2">
                                         <button
@@ -1567,13 +1871,13 @@ const AnalysisResults = ({
                                                 <RadarStats
                                                     players={selectedPlayers}
                                                     selectedStats={selectedRadarStats}
-                                                    allPlayersData={analysisData.target_player ? selectedPlayers : analysisData.players}
+                                                    allPlayersData={fingerprintScaleMode === 'selected' ? selectedPlayers : (analysisData.target_player ? selectedPlayers : analysisData.players)}
                                                 />
                                             ) : (
                                                 <HeatmapStats
                                                     players={selectedPlayers}
                                                     selectedStats={selectedRadarStats}
-                                                    allPlayersData={analysisData.target_player ? selectedPlayers : analysisData.players}
+                                                    allPlayersData={fingerprintScaleMode === 'selected' ? selectedPlayers : (analysisData.target_player ? selectedPlayers : analysisData.players)}
                                                 />
                                             )}
                                             <AnimatePresence>
@@ -1641,14 +1945,14 @@ const AnalysisResults = ({
                                         const radarColors = ["#38bdf8", "#818cf8", "#f472b6", "#fbbf24", "#34d399"];
                                         const color = radarColors[index % radarColors.length];
                                         return (
-                                            <div key={player.player} className="group flex items-center gap-4 p-4 rounded-2xl bg-white/[0.03] border border-white/5 hover:border-white/10 transition-all">
+                                            <div key={playerKey(player)} className="group flex items-center gap-4 p-4 rounded-2xl bg-white/[0.03] border border-white/5 hover:border-white/10 transition-all">
                                                 <div className="w-1.5 h-10 rounded-full" style={{ backgroundColor: color }} />
                                                 <div className="flex-1">
-                                                    <div className="font-bold text-white text-sm">{player.player}</div>
+                                                    <div className="font-bold text-white text-sm">{playerKey(player)}</div>
                                                     <div className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">{player.team}</div>
                                                 </div>
                                                 <button
-                                                    onClick={() => setSelectedPlayers(selectedPlayers.filter(p => p.player !== player.player))}
+                                                    onClick={() => setSelectedPlayers(selectedPlayers.filter(p => playerKey(p) !== playerKey(player)))}
                                                     className="opacity-0 group-hover:opacity-100 p-2 text-slate-500 hover:text-white transition-all"
                                                 >
                                                     <Trash2 size={16} />
