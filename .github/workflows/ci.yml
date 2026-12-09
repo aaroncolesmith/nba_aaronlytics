@@ -15,16 +15,13 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # Run in the production base image (Dockerfile: python:3.9-slim). Some asyncio behavior
+    # differs before 3.10, so test on the version that ships. A container rather than
+    # setup-python because the current Ubuntu runners no longer offer 3.9.
+    container: python:3.9-slim
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          # Match the production image (Dockerfile: python:3.9-slim). Some asyncio behavior
-          # differs before 3.10, so test on the version that ships.
-          python-version: "3.9"
-          cache: pip
-          cache-dependency-path: backend/requirements*.txt
-      - run: pip install -r backend/requirements-dev.txt
+      - run: pip install --no-cache-dir -r backend/requirements-dev.txt
       - name: pytest
         working-directory: backend
         run: python -m pytest -q
