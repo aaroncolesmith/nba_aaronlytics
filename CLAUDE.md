@@ -77,11 +77,16 @@ Full-stack NBA analytics platform. The React SPA is served by Vite in developmen
   15 minutes (`DATA_FRESHNESS_CHECK_SECONDS`) `download_file()` asks GitHub whether the `data`
   branch file changed, via a conditional GET on its ETag (stored next to it as `*.etag`), and only
   re-downloads when it has. If GitHub is unreachable, the cached copy is used.
-- In-memory cache: `_BOX_SCORES_CACHE` holds the processed DataFrame and is rebuilt whenever the
-  cached box-score file on disk has been replaced by a newer download.
-  `load_box_scores_df()` now just downloads, filters to `mp > 0`, renames a few BBRef column
-  variants, and applies `TEAM_MAPPING` — the derived-stat computation itself lives in
-  `collect_nba.py`, not here.
+- In-memory cache: `_GAMES_CACHE` and `_BOX_SCORES_CACHE` hold the processed DataFrames and are
+  rebuilt (in a worker thread) only when a cached parquet on disk has been replaced by a newer
+  download. `load_box_scores_df()` filters to `mp > 0`, renames a few BBRef column variants,
+  applies `TEAM_MAPPING`, attaches `season` (from games, deduped by `game_id`), `year` and
+  `decade`, and sorts by player then date; `_BOX_SCORES_CACHE['players']` is the career table
+  behind `/api/players`. The derived-stat computation itself lives in `collect_nba.py`.
+  These frames are shared across requests and threads: never modify them in place.
+- Heavy endpoints (`/api/analyze`, `/api/compare`, the `/api/ai/analyze` compute step, LLM calls)
+  run their CPU-bound or blocking work via `asyncio.to_thread`; routes with no awaits are plain
+  `def` so FastAPI runs them in its threadpool. Keep new pandas/sklearn work off the event loop.
 - `/api/analyze`, `/api/compare`, etc. still do their own request-time *aggregation* over these
   per-game columns (summing/averaging across whatever games/date-range was requested) — only the
   per-game precomputation moved out of the request path.

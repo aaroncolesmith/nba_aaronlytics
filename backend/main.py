@@ -27,7 +27,8 @@ from security import require_admin, rate_limit_llm, ADMIN_TOKEN_HEADER
 # Global cache for processed data
 _BOX_SCORES_CACHE = {
     'df': None,
-    'expiry': None,
+    'players': None,
+    'key': None,
     'timestamp': 0
 }
 
@@ -244,27 +245,39 @@ TEAM_MAPPING = {
     'UTA': 'Jazz', 'WAS': 'Wizards'
 }
 
-async def load_games_df():
-    path = await download_file(GAMES_URL, "nba_games.parquet")
+# In-memory copies of the processed data. Each is rebuilt only when download_file() has
+# replaced the parquet on disk, so normal requests never re-read or re-merge anything.
+# These frames are shared across requests (and threads): treat them as read-only, and
+# copy before adding or changing columns.
+_GAMES_CACHE = {'df': None, 'file_mtime': None}
+_GAMES_LOCK = asyncio.Lock()
+_BOX_LOCK = asyncio.Lock()
+
+
+def _process_games(path: str) -> pd.DataFrame:
     df = pd.read_parquet(path)
     # Apply team mapping to games data
     if 'home_team' in df.columns:
         df['home_team'] = df['home_team'].replace(TEAM_MAPPING)
     if 'visitor_team' in df.columns:
         df['visitor_team'] = df['visitor_team'].replace(TEAM_MAPPING)
+    df['date'] = pd.to_datetime(df['date'])
     return df
 
-async def load_box_scores_df():
-    global _BOX_SCORES_CACHE
-    
-    # download_file() keeps the parquet on disk in sync with the `data` branch (see
-    # DATA_FRESHNESS_CHECK_SECONDS). Reuse the processed DataFrame for as long as that file
-    # is unchanged, and reprocess as soon as a newer one has been downloaded.
-    path = await download_file(BOX_SCORES_URL, "nba_box_scores.parquet")
-    file_mtime = os.path.getmtime(path)
-    if _BOX_SCORES_CACHE['df'] is not None and _BOX_SCORES_CACHE.get('file_mtime') == file_mtime:
-        return _BOX_SCORES_CACHE['df']
 
+async def load_games_df():
+    path = await download_file(GAMES_URL, "nba_games.parquet")
+    file_mtime = os.path.getmtime(path)
+    if _GAMES_CACHE['df'] is not None and _GAMES_CACHE['file_mtime'] == file_mtime:
+        return _GAMES_CACHE['df']
+    async with _GAMES_LOCK:
+        if _GAMES_CACHE['df'] is None or _GAMES_CACHE['file_mtime'] != file_mtime:
+            df = await asyncio.to_thread(_process_games, path)
+            _GAMES_CACHE.update(df=df, file_mtime=file_mtime)
+    return _GAMES_CACHE['df']
+
+
+def _process_box_scores(path: str, games_df: pd.DataFrame) -> dict:
     start_time = time.time()
     logger.info("Starting load_box_scores_df processing...")
 
@@ -310,14 +323,51 @@ async def load_box_scores_df():
     # on every load) — they arrive already on `df` under the same column names used
     # throughout this file (on_court_mp, pts_home, impact_share, darko_lite, etc.).
 
-    _BOX_SCORES_CACHE = {
-        'df': df,
-        'timestamp': time.time(),
-        'file_mtime': file_mtime,
-    }
-    
+    # Game-level fields the endpoints filter and group on, joined once here rather than on
+    # every request. The box scores carry their own game date; season comes from the games
+    # table. A handful of games appear twice in the games table (rescraped with a corrected
+    # score), so keep one row per game_id or the join would double those games' box scores.
+    season_by_game = games_df.drop_duplicates('game_id', keep='last')[['game_id', 'season']]
+    df = df.merge(season_by_game, on='game_id', how='left')
+    df['date'] = pd.to_datetime(df['date'])
+    df['year'] = df['date'].dt.year
+    df['decade'] = (df['year'] // 10) * 10
+    # Chronological per player, so endpoints that take "first N games" needn't re-sort.
+    df = df.sort_values(['player', 'date'], kind='stable').reset_index(drop=True)
+
+    # Career summary per player, for the /api/players search box.
+    players = df.groupby('player').agg(
+        total_games=('game_id', 'count'),
+        first_game=('date', 'min'),
+        last_game=('date', 'max'),
+        total_minutes=('mp', 'sum'),
+    ).reset_index()
+    players['first_game'] = players['first_game'].dt.strftime('%Y-%m-%d')
+    players['last_game'] = players['last_game'].dt.strftime('%Y-%m-%d')
+    players = players.sort_values('total_games', ascending=False, kind='stable')
+
     logger.info(f"Finished load_box_scores_df processing in {time.time() - start_time:.2f} seconds.")
-    return df
+    return {'df': df, 'players': players}
+
+
+async def _load_box_scores_bundle() -> dict:
+    games_df = await load_games_df()
+    path = await download_file(BOX_SCORES_URL, "nba_box_scores.parquet")
+    key = (os.path.getmtime(path), _GAMES_CACHE['file_mtime'])
+    if _BOX_SCORES_CACHE.get('key') == key:
+        return _BOX_SCORES_CACHE
+    async with _BOX_LOCK:
+        if _BOX_SCORES_CACHE.get('key') != key:
+            bundle = await asyncio.to_thread(_process_box_scores, path, games_df)
+            _BOX_SCORES_CACHE.update(bundle, key=key, timestamp=time.time())
+    return _BOX_SCORES_CACHE
+
+
+async def load_box_scores_df():
+    """Processed box scores (mp > 0) with `date` (datetime), `season`, `year` and `decade`.
+    Shared and cached: do not modify in place."""
+    return (await _load_box_scores_bundle())['df']
+
 
 @app.get("/api/stat-definitions")
 async def get_stat_definitions():
@@ -334,7 +384,6 @@ async def get_seasons():
 @app.get("/api/games")
 async def get_games(date: Optional[str] = None):
     df = await load_games_df()
-    df['date'] = pd.to_datetime(df['date'])
     if date:
         target_date = pd.to_datetime(date)
         games = df[df['date'].dt.date == target_date.date()]
@@ -348,38 +397,9 @@ async def get_games(date: Optional[str] = None):
 @app.get("/api/players")
 async def get_players(search: Optional[str] = None):
     """Get list of all players for autocomplete/search"""
-    df = await load_box_scores_df()
-    games_df = await load_games_df()
-    
-    # Merge with games to get dates
-    df = df.merge(games_df[['game_id', 'date']], on='game_id', how='left', suffixes=('', '_game'))
-    
-    # Handle date column naming after merge
-    if 'date' not in df.columns and 'date_game' in df.columns:
-        df['date'] = df['date_game']
-    
-    df['date'] = pd.to_datetime(df['date'])
-    
-    # Group by player to get career stats
-    player_stats = df.groupby('player').agg({
-        'game_id': 'count',
-        'date': ['min', 'max'],
-        'mp': 'sum'
-    }).reset_index()
-    
-    player_stats.columns = ['player', 'total_games', 'first_game', 'last_game', 'total_minutes']
-    
-    # Convert datetime to string for JSON serialization
-    player_stats['first_game'] = player_stats['first_game'].dt.strftime('%Y-%m-%d')
-    player_stats['last_game'] = player_stats['last_game'].dt.strftime('%Y-%m-%d')
-    
-    # Filter by search term if provided
+    player_stats = (await _load_box_scores_bundle())['players']  # sorted by total games
     if search:
-        player_stats = player_stats[player_stats['player'].str.contains(search, case=False, na=False)]
-    
-    # Sort by total games (most games first)
-    player_stats = player_stats.sort_values('total_games', ascending=False)
-    
+        player_stats = player_stats[player_stats['player'].str.contains(search, case=False, na=False, regex=False)]
     return player_stats.head(100).to_dict(orient="records")
 
 @app.get("/api/compare")
@@ -394,22 +414,20 @@ async def compare_player(
     """
     Compare a player's early career stats to similar players in history.
     """
+    df = await load_box_scores_df()
+    # pandas/sklearn work is CPU-bound: run it in a worker thread so the event loop keeps
+    # serving other requests meanwhile.
+    return await asyncio.to_thread(
+        _compare_player_impl, df, player, max_games, min_minutes, stats, excluded_decades, require_all_stats
+    )
+
+
+def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_decades, require_all_stats):
     logger.info(f"=== Starting player comparison for: {player}, max_games: {max_games} ===")
     
     try:
-        df = await load_box_scores_df()
-        games_df = await load_games_df()
-        
-        df = df.merge(games_df[['game_id', 'date']], on='game_id', how='left', suffixes=('', '_game'))
-        if 'date' not in df.columns and 'date_game' in df.columns:
-            df['date'] = df['date_game']
-
-        df['date'] = pd.to_datetime(df['date'])
-        df['year'] = df['date'].dt.year
-        df['decade'] = (df['year'] // 10) * 10
-        
-        # Sort chronologically to get "First N Games"
-        df = df.sort_values(['player', 'date'])
+        # df is the shared cached frame: already has date/year/decade and is sorted by
+        # player then date, so groupby().head(N) below gives each player's first N games.
 
         # Calculate developmental window strictly relative to target player
         target_games_count = df[df['player'] == player]['game_id'].nunique()
@@ -623,37 +641,28 @@ async def analyze(
     stats: Optional[str] = None
 ):
     df = await load_box_scores_df()
-    games_df = await load_games_df()
+    # CPU-bound pandas/sklearn work runs in a worker thread so the event loop stays free.
+    return await asyncio.to_thread(
+        _analyze_impl, df, game_id, start_date, end_date, seasons, aggregate_by, min_minutes_pct, stats
+    )
 
+
+def _analyze_impl(df, game_id, start_date, end_date, seasons, aggregate_by, min_minutes_pct, stats):
+    # df is the shared cached frame (date and season already attached): filter into a new
+    # frame before changing anything.
     if game_id:
         df = df[df['game_id'] == game_id].copy()
     elif seasons:
         # Discrete season-set population filter (e.g. comparing one player's 1995-96 season
         # against a different player's 2001-02 season) - takes precedence over a continuous
-        # date range when both are somehow provided. load_box_scores_df()'s df has no season
-        # column of its own (that lives on games_df, keyed by game_id), so it must be merged
-        # in before filtering - also needed downstream for aggregate_by=player_season grouping.
+        # date range when both are somehow provided.
         season_list = [int(s.strip()) for s in seasons.split(',') if s.strip()]
-        df = df.merge(games_df[['game_id', 'season']], on='game_id', how='left')
         df = df[df['season'].isin(season_list)].copy()
     elif start_date and end_date:
-        df = df.merge(games_df[['game_id', 'date']], on='game_id', suffixes=('', '_game'))
-        if 'date' not in df.columns and 'date_game' in df.columns:
-            df['date'] = df['date_game']
-        df['date'] = pd.to_datetime(df['date'])
         df = df[(df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))]
 
     if df.empty:
         return {"error": "No data found for criteria"}
-
-    # player_season grouping needs a season column too - already merged in by the `seasons`
-    # branch above, but the game_id/date-range branches don't touch it, so backfill here.
-    if aggregate_by == 'player_season' and 'season' not in df.columns:
-        df = df.merge(games_df[['game_id', 'season']], on='game_id', how='left')
-
-    # First, add a date column if we're doing custom range analysis (for chronological team ordering)
-    if 'date' not in df.columns and (start_date or end_date or seasons):
-        df = df.merge(games_df[['game_id', 'date']], on='game_id', how='left')
 
     # Sort by player and date to ensure chronological team ordering
     if 'date' in df.columns:
@@ -998,7 +1007,7 @@ Return ONLY valid JSON. No preamble.
 """
 
     try:
-        raw = client.query(prompt, system_prompt=system_prompt)
+        raw = await asyncio.to_thread(client.query, prompt, system_prompt=system_prompt)
     except Exception as e:
         return {"headline": "Analysis complete.", "insights": [f"Could not generate AI insights: {str(e)}"]}
 
@@ -1024,7 +1033,7 @@ Return ONLY valid JSON. No preamble.
 
 
 @app.get("/api/ai/ollama/models")
-async def get_ollama_models():
+def get_ollama_models():
     """Fetch the list of models currently available in the local Ollama instance."""
     import requests as _req
     try:
@@ -1039,7 +1048,7 @@ async def get_ollama_models():
 
 
 @app.get("/api/ai/models")
-async def get_all_models():
+def get_all_models():
     """
     Return all available models grouped by provider.
     - ollama: fetched live from local Ollama instance
@@ -1215,7 +1224,7 @@ async def ai_interpret(body: AIQuery):
     prompt = get_interpretation_prompt(body.query)
 
     try:
-        raw_response = client.query(prompt, system_prompt=ANALYSIS_SYSTEM_PROMPT)
+        raw_response = await asyncio.to_thread(client.query, prompt, system_prompt=ANALYSIS_SYSTEM_PROMPT)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"LLM call failed: {str(e)}")
 
@@ -1313,6 +1322,12 @@ async def ai_analyze(body: AIQuery):
             "plan": interpret_result.get("plan"),
         }
 
+    # Step 2: Load data, then filter + compute in a worker thread (CPU-bound pandas work)
+    df = await load_box_scores_df()
+    return await asyncio.to_thread(_ai_analyze_compute, df, interpret_result)
+
+
+def _ai_analyze_compute(df, interpret_result):
     plan = interpret_result["plan"]
     analysis_type = plan.get("analysis_type", "ranking")
     metrics = plan.get("metrics", [])
@@ -1320,15 +1335,7 @@ async def ai_analyze(body: AIQuery):
     end_date = plan.get("end_date")
     players_filter = plan.get("players", [])
 
-    # Step 2: Load & filter data
-    df = await load_box_scores_df()
-    games_df = await load_games_df()
-
-    df = df.merge(games_df[['game_id', 'date']], on='game_id', how='left', suffixes=('', '_game'))
-    if 'date' not in df.columns and 'date_game' in df.columns:
-        df['date'] = df['date_game']
-    df['date'] = pd.to_datetime(df['date'])
-
+    # df is the shared cached frame (dates already parsed): filtering below makes new frames.
     if start_date:
         df = df[df['date'] >= pd.to_datetime(start_date)]
     if end_date:
@@ -1649,7 +1656,7 @@ def _run_pca_pipeline(df: pd.DataFrame, feature_cols: list, id_col: str = "playe
 
 
 @app.get("/api/college/seasons")
-async def college_seasons():
+def college_seasons():
     """List available college seasons based on committed parquet files."""
     if not os.path.exists(COLLEGE_DATA_DIR):
         return {"seasons": []}
@@ -1681,7 +1688,7 @@ def _add_player_labels(players: list) -> None:
 
 
 @app.get("/api/college/analyze")
-async def college_analyze(
+def college_analyze(
     season: str = "2026",
     stats: Optional[str] = None,
 ):
