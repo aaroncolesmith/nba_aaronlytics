@@ -12,3 +12,7 @@ frontend/node_modules
 backend/venv
 backend/__pycache__
 backend/cache
+# Local secrets and AI state: never bake into the image
+backend/.env
+backend/ai_settings.json
+backend/query_log.jsonl

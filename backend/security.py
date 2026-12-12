@@ -10,6 +10,10 @@ Configuration (environment variables):
   AI_DAILY_LIMIT           Limit across all clients per rolling 24h (default 500). Bounds spend
                            even if someone rotates IPs.
 
+  AI_LOG_WRITES_PER_MINUTE Per-client limit on query-log writes (default 20).
+  AI_LOG_WRITES_PER_DAY    Limit on query-log writes across all clients per rolling 24h
+                           (default 2000). The log is stored durably, so this bounds its growth.
+
 Limits are kept in memory, so they apply per server instance: on Cloud Run the effective
 ceiling is the limit times the number of instances (cap that with --max-instances).
 Requests carrying a valid admin token skip the rate limits.
@@ -112,3 +116,39 @@ async def rate_limit_llm(request: Request) -> None:
     if len(_per_client) > 10000:
         for key in [k for k, v in _per_client.items() if not v or v[-1] <= now - _HOUR]:
             del _per_client[key]
+
+
+_log_per_client: dict = defaultdict(deque)  # ip -> timestamps of log writes in the last minute
+_log_global: deque = deque()  # timestamps of all log writes in the last 24h
+
+
+async def rate_limit_log_writes(request: Request) -> None:
+    """FastAPI dependency for the public query-log write routes."""
+    if _has_valid_admin_token(request):
+        return
+
+    now = time.time()
+    hits = _log_per_client[client_ip(request)]
+    while hits and hits[0] <= now - _MINUTE:
+        hits.popleft()
+    while _log_global and _log_global[0] <= now - _DAY:
+        _log_global.popleft()
+
+    if len(hits) >= _env_int("AI_LOG_WRITES_PER_MINUTE", 20):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many log writes. Please wait a minute.",
+            headers={"Retry-After": str(_retry_after(hits[0], _MINUTE, now))},
+        )
+    if len(_log_global) >= _env_int("AI_LOG_WRITES_PER_DAY", 2000):
+        raise HTTPException(
+            status_code=429,
+            detail="The query log has reached its daily limit.",
+            headers={"Retry-After": str(_retry_after(_log_global[0], _DAY, now))},
+        )
+
+    hits.append(now)
+    _log_global.append(now)
+    if len(_log_per_client) > 10000:
+        for key in [k for k, v in _log_per_client.items() if not v or v[-1] <= now - _MINUTE]:
+            del _log_per_client[key]

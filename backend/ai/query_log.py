@@ -1,45 +1,32 @@
 """
 Query log — stores per-query performance + rating data so we can compare models.
-Uses JSONL (newline-delimited JSON) for simple, append-friendly storage.
+Entries are kept by ai.store (a local JSONL file, or Firestore in production).
+These functions block on storage I/O: call them from plain `def` routes or a worker thread.
 """
-import os
-import json
 import logging
-from datetime import datetime, timezone
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from statistics import mean, median
+
+from ai.store import get_store
 
 logger = logging.getLogger(__name__)
 
-LOG_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "query_log.jsonl")
-
 
 def append_entry(entry: Dict[str, Any]) -> None:
-    """Append a single log entry to the JSONL file."""
+    """Store a single log entry. Logging is best-effort: failures are logged, not raised."""
     try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry) + "\n")
+        get_store().append_log(entry)
     except Exception as e:
         logger.error(f"Failed to write query log: {e}")
 
 
 def read_entries() -> List[Dict[str, Any]]:
-    """Read all log entries from disk."""
-    if not os.path.exists(LOG_FILE):
-        return []
-    entries = []
+    """Recent log entries, oldest first."""
     try:
-        with open(LOG_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        entries.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+        return get_store().read_log()
     except Exception as e:
         logger.error(f"Failed to read query log: {e}")
-    return entries
+        return []
 
 
 def get_summary() -> Dict[str, Any]:
@@ -53,7 +40,7 @@ def get_summary() -> Dict[str, Any]:
 
     by_model: Dict[str, List[Dict]] = {}
     for e in entries:
-        m = e.get("model", "unknown")
+        m = e.get("model") or "unknown"
         by_model.setdefault(m, []).append(e)
 
     summary: Dict[str, Any] = {}
