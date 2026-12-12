@@ -572,12 +572,7 @@ def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_dec
             raise HTTPException(status_code=404, detail="Target player excluded by filters")
         
         # PCA Execution
-        X = df_processed[selected_for_pca].fillna(0).replace([np.inf, -np.inf], 0)
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
-        pca = PCA(n_components=2)
-        X_pca = pca.fit_transform(X_scaled)
-        
+        X_pca, pca = _pca_project(df_processed, selected_for_pca)
         df_processed['pca_x'] = X_pca[:, 0]
         df_processed['pca_y'] = X_pca[:, 1]
         
@@ -592,42 +587,11 @@ def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_dec
         df_processed.loc[df_processed['player'] == player, 'cluster'] = 3
         df_processed.loc[df_processed['player'].isin(closest_players['player']), 'cluster'] = 2
         
-        loadings = pca.components_.T * np.sqrt(pca.explained_variance_)
-        loadings_list = [{"feature": f, "x": float(l[0]), "y": float(l[1]), "magnitude": float(np.sqrt(l[0]**2 + l[1]**2))} 
-                         for f, l in zip(selected_for_pca, loadings)]
-        loadings_list = sorted(loadings_list, key=lambda x: x['magnitude'], reverse=True)
-        
-        # Extract key features (most impactful stats based on PCA loadings)
-        # Get top features by magnitude for tooltip display
-        key_features = [l['feature'] for l in loadings_list[:15]]  # Top 15 most impactful features
-        
-        # Z-scores for player-specific top stats (use only key features for tooltips)
-        X_key = df_processed[key_features].fillna(0).replace([np.inf, -np.inf], 0)
-        X_key_mean = X_key.mean()
-        X_key_std = X_key.std().replace(0, 1)
-        X_key_zscores = (X_key - X_key_mean) / X_key_std
-        
-        top_stats_list = []
-        for idx, row in X_key_zscores.iterrows():
-            p_stats = []
-            for col in key_features:
-                p_stats.append({
-                    "feature": col,
-                    "z_score": float(row[col]),
-                    "value": float(X_key.loc[idx, col])
-                })
-            p_stats = sorted(p_stats, key=lambda x: abs(x['z_score']), reverse=True)
-            top_stats_list.append(p_stats[:8])  # Top 8 standout stats per player
-
-        players_dict = df_processed.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
-        for i in range(len(players_dict)):
-            players_dict[i]['top_impact_stats'] = top_stats_list[i]
-            # No real +/- data in this window - null out on/off rather than show a
-            # number computed from missing data (see has_plus_minus above)
-            if players_dict[i].get('pm_games_tracked', 0) == 0:
-                players_dict[i]['on_net_rtg'] = None
-                players_dict[i]['off_net_rtg'] = None
-                players_dict[i]['on_off_diff'] = None
+        loadings_list = _loadings_list(_pca_loadings(pca, selected_for_pca))
+        # Tooltips use the 15 stats that drive the projection most.
+        key_features = [l['feature'] for l in loadings_list[:15]]
+        players_dict = _player_records(df_processed, key_features)
+        _null_untracked_on_off(players_dict)
 
         return {
             "players": players_dict,
@@ -813,105 +777,27 @@ def _analyze_impl(df, game_id, start_date, end_date, seasons, aggregate_by, min_
     if not selected_for_pca:
         selected_for_pca = [s for s in ['pts_pg', 'ast_pg', 'trb_pg', 'gmsc'] if s in df_processed.columns]
 
-    # Run PCA on all selected features
-    X = df_processed[selected_for_pca].fillna(0).replace([np.inf, -np.inf], 0)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-    
-    pca = PCA(n_components=2)
-    X_pca = pca.fit_transform(X_scaled)
-    
-    kmeans = KMeans(n_clusters=min(5, len(df_processed)), random_state=42, n_init='auto')
-    df_processed['cluster'] = kmeans.fit_predict(X_pca)
-    df_processed['pca_x'] = X_pca[:, 0]
-    df_processed['pca_y'] = X_pca[:, 1]
-    
-    # Calculate loadings with magnitude (distance from zero)
-    loadings = pca.components_.T * np.sqrt(pca.explained_variance_)
-    loadings_df = pd.DataFrame({
-        'feature': selected_for_pca,
-        'x': loadings[:, 0],
-        'y': loadings[:, 1]
-    })
-    loadings_df['distance_from_zero'] = np.sqrt(loadings_df['x']**2 + loadings_df['y']**2)
-    
-    # Following quick_clstr_util logic: select most extreme loadings
-    # Get top/bottom 5 in x direction and top/bottom 5 in y direction
-    extreme_loadings = pd.concat([
-        loadings_df.nsmallest(5, 'x'),
-        loadings_df.nlargest(5, 'x'),
-        loadings_df.nsmallest(5, 'y'),
-        loadings_df.nlargest(5, 'y')
-    ]).drop_duplicates()
-    
-    # Sort by distance from zero to rank by impact
-    extreme_loadings = extreme_loadings.sort_values('distance_from_zero', ascending=False)
-    key_features = extreme_loadings['feature'].tolist()
-    
-    # Build loadings list for frontend (all features, sorted by magnitude)
-    loadings_list = []
-    for _, row in loadings_df.iterrows():
-        loadings_list.append({
-            "feature": row['feature'],
-            "x": float(row['x']),
-            "y": float(row['y']),
-            "magnitude": float(row['distance_from_zero'])
-        })
-    loadings_list = sorted(loadings_list, key=lambda x: x['magnitude'], reverse=True)
-
-    # Z-scores for player-specific top stats (use only key features for tooltips)
-    X_key = df_processed[key_features].fillna(0).replace([np.inf, -np.inf], 0)
-    X_key_mean = X_key.mean()
-    X_key_std = X_key.std().replace(0, 1)
-    X_key_zscores = (X_key - X_key_mean) / X_key_std
-    
-    top_stats_list = []
-    for idx, row in X_key_zscores.iterrows():
-        p_stats = []
-        for col in key_features:
-            p_stats.append({
-                "feature": col,
-                "z_score": float(row[col]),
-                "value": float(X_key.loc[idx, col])
-            })
-        p_stats = sorted(p_stats, key=lambda x: abs(x['z_score']), reverse=True)
-        top_stats_list.append(p_stats[:8])
-
-    players_dict = df_processed.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
-    for i in range(len(players_dict)):
-        players_dict[i]['top_impact_stats'] = top_stats_list[i]
-        # No real +/- data in this window - null out on/off rather than show a
-        # number computed from missing data (see has_plus_minus above)
-        if players_dict[i].get('pm_games_tracked', 0) == 0:
-            players_dict[i]['on_net_rtg'] = None
-            players_dict[i]['off_net_rtg'] = None
-            players_dict[i]['on_off_diff'] = None
+    result = _run_pca_pipeline(df_processed, selected_for_pca, all_numeric_stats=potential_inputs)
+    players_dict = result["players"]
+    _null_untracked_on_off(players_dict)
+    for p in players_dict:
         # Distinct display/identity label so the same player can appear as multiple
         # season-rows in one analysis (aggregate_by=player_season) without colliding -
         # always set, even in plain player mode, so the frontend never has to special-case.
-        season_val = players_dict[i].get('season') if aggregate_by == 'player_season' else None
+        season_val = p.get('season') if aggregate_by == 'player_season' else None
         if season_val:
             season_int = int(season_val)
-            players_dict[i]['player_label'] = f"{players_dict[i]['player']} {season_int - 1}-{str(season_int)[-2:]}"
+            p['player_label'] = f"{p['player']} {season_int - 1}-{str(season_int)[-2:]}"
         else:
-            players_dict[i]['player_label'] = players_dict[i]['player']
+            p['player_label'] = p['player']
 
-    return {
-        "players": players_dict,
-        "loadings": loadings_list,  # All features sorted by magnitude
-        "key_features": key_features,  # Most extreme/impactful features for this game
-        "global_top_driver": loadings_list[0] if loadings_list else None,
-        "available_stats": [l['feature'] for l in loadings_list],
-        "all_numeric_stats": potential_inputs,
-        "explained_variance": pca.explained_variance_ratio_.tolist(),
-        "minute_threshold": current_threshold,
-        "debug": {
-            "pct_received": pct_val,
-            "players_before": players_before,
-            "players_after": players_after
-        }
+    result["minute_threshold"] = current_threshold
+    result["debug"] = {
+        "pct_received": pct_val,
+        "players_before": players_before,
+        "players_after": players_after
     }
-
+    return result
 
 # ─────────────────────────────────────────────────────────────────────────────
 # AI ENDPOINTS
@@ -1613,65 +1499,94 @@ def _load_college_comps(season: int) -> pd.DataFrame:
     return pd.read_parquet(path)
 
 
-def _run_pca_pipeline(df: pd.DataFrame, feature_cols: list, id_col: str = "player") -> dict:
-    """Shared PCA core: StandardScaler → PCA(2) → KMeans → loadings → z-score tooltips.
-    Returns a dict matching the /api/analyze response shape."""
+# ─────────────────────────────────────────────────────────────────────────────
+# SHARED PCA PIPELINE (/api/analyze, /api/compare, /api/college/analyze)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _pca_project(df: pd.DataFrame, feature_cols: list):
+    """StandardScaler → PCA(2) over feature_cols. Returns (coords, fitted PCA)."""
     X = df[feature_cols].fillna(0).replace([np.inf, -np.inf], 0)
-    # Clip to ±10 std-devs per column to prevent overflow in PCA matmul
-    col_std = X.std().replace(0, 1)
-    X = X.clip(lower=-10 * col_std, upper=10 * col_std, axis=1)
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X)
-
+    # Clip each column to its mean ± 10 std-devs so one extreme value can't overflow the PCA
+    # matmul. (Centred on the mean: clipping to ±10σ around zero flattened stats like TS% or
+    # ORtg, whose values all sit more than 10σ from zero, into a constant.)
+    mean, std = X.mean(), X.std().replace(0, 1)
+    X = X.clip(lower=mean - 10 * std, upper=mean + 10 * std, axis=1)
+    X_scaled = StandardScaler().fit_transform(X)
     pca = PCA(n_components=2)
-    X_pca = pca.fit_transform(X_scaled)
+    return pca.fit_transform(X_scaled), pca
 
+
+def _pca_loadings(pca, feature_cols: list) -> pd.DataFrame:
+    """Per-feature loadings (in feature_cols order) with their distance from the origin."""
+    loadings = pca.components_.T * np.sqrt(pca.explained_variance_)
+    df = pd.DataFrame({"feature": feature_cols, "x": loadings[:, 0], "y": loadings[:, 1]})
+    df["distance_from_zero"] = np.sqrt(df["x"] ** 2 + df["y"] ** 2)
+    return df
+
+
+def _loadings_list(loadings_df: pd.DataFrame) -> list:
+    """Loadings for the frontend, strongest first."""
+    return sorted(
+        [{"feature": r["feature"], "x": float(r["x"]), "y": float(r["y"]), "magnitude": float(r["distance_from_zero"])}
+         for _, r in loadings_df.iterrows()],
+        key=lambda x: x["magnitude"], reverse=True
+    )
+
+
+def _extreme_features(loadings_df: pd.DataFrame) -> list:
+    """The 5 most negative and most positive loadings on each axis, strongest first."""
+    extreme = pd.concat([
+        loadings_df.nsmallest(5, "x"), loadings_df.nlargest(5, "x"),
+        loadings_df.nsmallest(5, "y"), loadings_df.nlargest(5, "y"),
+    ]).drop_duplicates().sort_values("distance_from_zero", ascending=False)
+    return extreme["feature"].tolist()
+
+
+def _player_records(df: pd.DataFrame, key_features: list, top_n: int = 8) -> list:
+    """Rows as JSON-safe dicts, each with `top_impact_stats`: its top_n key features by |z-score|."""
+    X = df[key_features].fillna(0).replace([np.inf, -np.inf], 0)
+    Z = (X - X.mean()) / X.std().replace(0, 1)
+    values, zscores = X.to_numpy(dtype=float), Z.to_numpy(dtype=float)
+
+    records = df.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
+    for r, rec in enumerate(records):
+        stats = [{"feature": col, "z_score": float(zscores[r, j]), "value": float(values[r, j])}
+                 for j, col in enumerate(key_features)]
+        rec["top_impact_stats"] = sorted(stats, key=lambda s: abs(s["z_score"]), reverse=True)[:top_n]
+    return records
+
+
+def _null_untracked_on_off(players: list) -> None:
+    """Rows with no real +/- data in the window: null on/off rather than show a number computed
+    from missing data (see has_plus_minus in the box-score loader)."""
+    for p in players:
+        if p.get("pm_games_tracked", 0) == 0:
+            p["on_net_rtg"] = None
+            p["off_net_rtg"] = None
+            p["on_off_diff"] = None
+
+
+def _run_pca_pipeline(df: pd.DataFrame, feature_cols: list, all_numeric_stats: Optional[list] = None) -> dict:
+    """PCA(2) + KMeans clusters + loadings + z-score tooltips, in the /api/analyze response shape.
+    Does not modify df."""
+    X_pca, pca = _pca_project(df, feature_cols)
     kmeans = KMeans(n_clusters=min(5, len(df)), random_state=42, n_init="auto")
     df = df.copy()
     df["cluster"] = kmeans.fit_predict(X_pca)
     df["pca_x"] = X_pca[:, 0]
     df["pca_y"] = X_pca[:, 1]
 
-    loadings = pca.components_.T * np.sqrt(pca.explained_variance_)
-    loadings_df = pd.DataFrame({"feature": feature_cols, "x": loadings[:, 0], "y": loadings[:, 1]})
-    loadings_df["distance_from_zero"] = np.sqrt(loadings_df["x"] ** 2 + loadings_df["y"] ** 2)
-
-    extreme = pd.concat([
-        loadings_df.nsmallest(5, "x"), loadings_df.nlargest(5, "x"),
-        loadings_df.nsmallest(5, "y"), loadings_df.nlargest(5, "y"),
-    ]).drop_duplicates().sort_values("distance_from_zero", ascending=False)
-    key_features = extreme["feature"].tolist()
-
-    loadings_list = sorted(
-        [{"feature": r["feature"], "x": float(r["x"]), "y": float(r["y"]), "magnitude": float(r["distance_from_zero"])}
-         for _, r in loadings_df.iterrows()],
-        key=lambda x: x["magnitude"], reverse=True
-    )
-
-    X_key = df[key_features].fillna(0).replace([np.inf, -np.inf], 0)
-    X_key_std = X_key.std().replace(0, 1)
-    X_key_z = (X_key - X_key.mean()) / X_key_std
-
-    top_stats_list = []
-    for idx_row in X_key_z.index:
-        p_stats = sorted(
-            [{"feature": col, "z_score": float(X_key_z.loc[idx_row, col]), "value": float(X_key.loc[idx_row, col])}
-             for col in key_features],
-            key=lambda s: abs(s["z_score"]), reverse=True
-        )
-        top_stats_list.append(p_stats[:8])
-
-    players_dict = df.replace([np.inf, -np.inf], np.nan).fillna(0).to_dict(orient="records")
-    for i in range(len(players_dict)):
-        players_dict[i]["top_impact_stats"] = top_stats_list[i]
+    loadings_df = _pca_loadings(pca, feature_cols)
+    loadings_list = _loadings_list(loadings_df)
+    key_features = _extreme_features(loadings_df)
 
     return {
-        "players": players_dict,
+        "players": _player_records(df, key_features),
         "loadings": loadings_list,
         "key_features": key_features,
         "global_top_driver": loadings_list[0] if loadings_list else None,
         "available_stats": [l["feature"] for l in loadings_list],
-        "all_numeric_stats": feature_cols,
+        "all_numeric_stats": all_numeric_stats if all_numeric_stats is not None else feature_cols,
         "explained_variance": pca.explained_variance_ratio_.tolist(),
     }
 
