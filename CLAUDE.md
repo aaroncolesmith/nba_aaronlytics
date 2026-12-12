@@ -99,6 +99,8 @@ FastAPI application with five groups of endpoints:
 - **`/api/college/*`** — College stats: `/college/seasons` lists available seasons; `/college/analyze?season=2026` loads the committed parquet files and runs the same PCA pipeline over college anchors + their nearest-neighbor comps. Response shape is identical to `/api/analyze` so the frontend reuses `<AnalysisResults/>` unchanged.
 - **`/api/ai/*`** — AI assistant pipeline: `/ai/interpret` → plan, `/ai/analyze` → full pipeline, `/ai/insights` → narrative generation.
 
+The PCA code is shared: `_run_pca_pipeline` (PCA + KMeans + loadings + tooltips, in the `/api/analyze` response shape) serves `/api/analyze` and `/api/college/analyze`; `/api/compare` builds on the same pieces (`_pca_project`, `_pca_loadings`, `_player_records`) but colours by distance to the target instead of KMeans. `_pca_project` clips each stat to its mean ± 10σ before scaling. Change PCA behaviour there, not per route.
+
 #### College data schema (`backend/data/`)
 - `college_<year>_players.parquet` — one row per player-season; anchors flagged `is_anchor=True`; includes `player_class`, `position_label`, `season`, all rate/advanced stats.
 - `college_<year>_comps.parquet` — anchor→comp edge table: `anchor_trid`, `neighbor_name`, `neighbor_season`, `rank` (1–10), `similarity` (0–100).
