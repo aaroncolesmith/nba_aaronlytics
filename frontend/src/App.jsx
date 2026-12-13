@@ -20,7 +20,8 @@ import {
     LayoutGrid,
     Share2,
     Sparkles,
-    FlaskConical
+    FlaskConical,
+    AlertCircle
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import PCAPlot from './components/PCAPlot';
@@ -31,6 +32,7 @@ import HeatmapStats from './components/HeatmapStats';
 import AskAI from './components/AskAI';
 import AIPerformanceLog from './components/AIPerformanceLog';
 import { cleanLabel, playerKey } from './utils/statDisplay';
+import { apiErrorMessage } from './utils/apiError';
 
 // all_stat (PTS+TRB+AST) hidden for now - kept computed server-side, just not offered as a pickable stat
 const COUNTING_STATS = ['pts', 'ast', 'trb', 'stl', 'blk', 'tov', 'pf', 'plus_minus', 'missed_shots', 'stocks', 'wins', 'win_shares', 'off_win_shares', 'def_win_shares'];
@@ -73,6 +75,7 @@ const COLLEGE_STAT_PRESETS = {
 const App = () => {
     const [view, setView] = useState('dashboard'); // dashboard, game, custom, college
     const [loading, setLoading] = useState(false);
+    const [errorMessage, setErrorMessage] = useState(null); // shown in a banner above the current view
     const [collegeSeasons, setCollegeSeasons] = useState([]);
     const [collegeSeason, setCollegeSeason] = useState(2026);
     const [collegeData, setCollegeData] = useState(null);
@@ -227,6 +230,7 @@ const App = () => {
     const fetchCollegeData = async (season, stats) => {
         setCollegeLoading(true);
         setCollegeData(null);
+        setErrorMessage(null);
         try {
             const statsParam = (stats || selectedCollegeStats).length > 0
                 ? `&stats=${(stats || selectedCollegeStats).join(',')}`
@@ -244,6 +248,7 @@ const App = () => {
             }
         } catch (err) {
             console.error("Error fetching college data:", err);
+            setErrorMessage(apiErrorMessage(err, "Couldn't load college data."));
         } finally {
             setCollegeLoading(false);
         }
@@ -267,6 +272,7 @@ const App = () => {
         } catch (err) {
             console.error("Error fetching games:", err);
             setGames([]);
+            setErrorMessage(apiErrorMessage(err, "Couldn't load games."));
         }
     };
 
@@ -277,23 +283,20 @@ const App = () => {
         setLoading(true);
         setPcaZoomState(null);
         setSelectedGame(game);
+        setErrorMessage(null);
         try {
             const statsParam = selectedPcaStats.join(',');
             const res = await axios.get(`/api/analyze?game_id=${gameId}&stats=${statsParam}&min_minutes_pct=${minMinutesPct}`);
-            if (res.data.error) {
-                console.error("Analysis error:", res.data.error);
-                setAnalysisData(null);
-            } else {
-                setAnalysisData(res.data);
-                setSelectedPlayers([]);
-                setResultTab('scatter');
-                if (res.data.available_stats) {
-                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
-                }
+            setAnalysisData(res.data);
+            setSelectedPlayers([]);
+            setResultTab('scatter');
+            if (res.data.available_stats) {
+                setSelectedRadarStats(res.data.available_stats.slice(0, 5));
             }
         } catch (err) {
             console.error("Error fetching analysis:", err);
             setAnalysisData(null);
+            setErrorMessage(apiErrorMessage(err, "Couldn't analyze that game."));
         } finally {
             setLoading(false);
         }
@@ -302,6 +305,7 @@ const App = () => {
     const handleCustomAnalyze = async () => {
         setLoading(true);
         setPcaZoomState(null);
+        setErrorMessage(null);
         try {
             const statsParam = selectedPcaStats.join(',');
             const params = {
@@ -316,23 +320,19 @@ const App = () => {
                 params.end_date = endDate;
             }
             const res = await axios.get(`/api/analyze`, { params });
-            if (res.data.error) {
-                console.error("Custom analysis error:", res.data.error);
-                setAnalysisData(null);
-            } else {
-                setAnalysisData(res.data);
-                setSelectedPlayers([]);
-                setResultTab('scatter');
-                if (res.data.available_stats) {
-                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
-                }
-                if (res.data.loadings && res.data.loadings.length > 0) {
-                    setActiveBarChartTab(res.data.loadings[0].feature);
-                }
+            setAnalysisData(res.data);
+            setSelectedPlayers([]);
+            setResultTab('scatter');
+            if (res.data.available_stats) {
+                setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+            }
+            if (res.data.loadings && res.data.loadings.length > 0) {
+                setActiveBarChartTab(res.data.loadings[0].feature);
             }
         } catch (err) {
             console.error("Error during custom analysis:", err);
             setAnalysisData(null);
+            setErrorMessage(apiErrorMessage(err, "Couldn't run that analysis."));
         } finally {
             setLoading(false);
         }
@@ -346,6 +346,7 @@ const App = () => {
         setAnalysisData(null);
         setCompareData(null);
         setCollegeData(null);
+        setErrorMessage(null);
         setResultTab('scatter');
     };
 
@@ -471,6 +472,7 @@ const App = () => {
 
         setCompareLoading(true);
         setPcaZoomState(null);
+        setErrorMessage(null);
         try {
             const statsParam = selectedPcaStats.join(',');
             const excludedParam = excludedDecades.join(',');
@@ -484,33 +486,28 @@ const App = () => {
                     require_all_stats: requireAllStats
                 }
             });
-            if (res.data.error) {
-                console.error("Compare error:", res.data.error);
-                setCompareData(null);
-            } else {
-                setCompareData(res.data);
-                setResultTab('scatter');
+            setCompareData(res.data);
+            setResultTab('scatter');
 
-                // Initialize selected players with target and comparisons for immediate visualization
-                const allPlayers = res.data.players;
-                const target = allPlayers.find(p => p.player === res.data.target_player);
-                const comparisons = (res.data.comparison_players || []).map(name =>
-                    allPlayers.find(p => p.player === name)
-                ).filter(Boolean);
+            // Initialize selected players with target and comparisons for immediate visualization
+            const allPlayers = res.data.players;
+            const target = allPlayers.find(p => p.player === res.data.target_player);
+            const comparisons = (res.data.comparison_players || []).map(name =>
+                allPlayers.find(p => p.player === name)
+            ).filter(Boolean);
 
-                setSelectedPlayers([target, ...comparisons].filter(Boolean));
+            setSelectedPlayers([target, ...comparisons].filter(Boolean));
 
-                if (res.data.available_stats) {
-                    setSelectedRadarStats(res.data.available_stats.slice(0, 5));
-                }
-                if (res.data.loadings && res.data.loadings.length > 0) {
-                    setActiveBarChartTab(res.data.loadings[0].feature);
-                }
+            if (res.data.available_stats) {
+                setSelectedRadarStats(res.data.available_stats.slice(0, 5));
+            }
+            if (res.data.loadings && res.data.loadings.length > 0) {
+                setActiveBarChartTab(res.data.loadings[0].feature);
             }
         } catch (err) {
             console.error("Error during player comparison:", err);
             setCompareData(null);
-            alert("Error comparing player. Please try again.");
+            setErrorMessage(apiErrorMessage(err, "Couldn't compare that player."));
         } finally {
             setCompareLoading(false);
         }
@@ -815,6 +812,15 @@ const App = () => {
             {/* Main Content */}
             <main className="p-8 bg-gradient-premium min-h-screen">
                 <div className="max-w-7xl mx-auto">
+                    {errorMessage && (
+                        <div role="alert" className="mb-6 bg-red-500/10 border border-red-500/20 rounded-2xl p-4 flex items-start gap-3">
+                            <AlertCircle size={18} className="text-red-400 mt-0.5 shrink-0" />
+                            <p className="text-sm text-red-300 flex-1">{errorMessage}</p>
+                            <button onClick={() => setErrorMessage(null)} aria-label="Dismiss error" className="text-red-300/70 hover:text-red-200">
+                                <X size={16} />
+                            </button>
+                        </div>
+                    )}
                     <AnimatePresence mode="wait">
                         {view === 'ask' ? (
                             <motion.div key="ask-view" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -20 }}>

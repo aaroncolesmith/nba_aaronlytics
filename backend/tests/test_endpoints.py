@@ -61,9 +61,34 @@ def test_analyze_single_game(client):
     assert all(p["gp"] == 1 for p in body["players"])
 
 
-def test_analyze_no_data(client):
-    body = client.get("/api/analyze?start_date=2010-01-01&end_date=2010-02-01").json()
-    assert "error" in body
+def test_analyze_no_data_is_404(client):
+    r = client.get("/api/analyze?start_date=2010-01-01&end_date=2010-02-01")
+    assert r.status_code == 404
+    assert "No games" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("query", [
+    "start_date=not-a-date&end_date=2023-11-20",
+    "start_date=2023-11-20&end_date=2023-11-06",
+    "seasons=2024,abc",
+    "start_date=2023-11-06&end_date=2023-11-20&stats=pts_pg",
+])
+def test_analyze_bad_input_is_400(client, query):
+    r = client.get(f"/api/analyze?{query}")
+    assert r.status_code == 400
+    assert r.json()["detail"]
+
+
+def test_compare_unknown_player_is_404(client):
+    r = client.get("/api/compare?player=Nobody%20Atall&max_games=5")
+    assert r.status_code == 404
+    assert "Nobody Atall" in r.json()["detail"]
+
+
+def test_compare_keeps_its_own_4xx(client):
+    # Too few stats used to surface as a 500 from the catch-all.
+    r = client.get("/api/compare?player=Payton%20Pritchard&max_games=5&stats=pts_pg")
+    assert r.status_code == 400
 
 
 def test_compare(client):

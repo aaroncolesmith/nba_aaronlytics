@@ -444,6 +444,8 @@ def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_dec
 
         # Calculate developmental window strictly relative to target player
         target_games_count = df[df['player'] == player]['game_id'].nunique()
+        if target_games_count == 0:
+            raise HTTPException(status_code=404, detail=f"No games found for {player}.")
         effective_max = min(max_games, target_games_count)
         logger.info(f"Target player '{player}' has {target_games_count} games. Analyzing first {effective_max} games for all.")
 
@@ -572,6 +574,7 @@ def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_dec
             raise HTTPException(status_code=404, detail="Target player excluded by filters")
         
         # PCA Execution
+        _require_plottable(df_processed, selected_for_pca)
         X_pca, pca = _pca_project(df_processed, selected_for_pca)
         df_processed['pca_x'] = X_pca[:, 0]
         df_processed['pca_y'] = X_pca[:, 1]
@@ -603,9 +606,11 @@ def _compare_player_impl(df, player, max_games, min_minutes, stats, excluded_dec
             "all_numeric_stats": potential_inputs,
             "key_features": key_features
         }
-    except Exception as e:
-        logger.error(f"Error during player comparison: {str(e)}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.error("Error during player comparison", exc_info=True)
+        raise HTTPException(status_code=500, detail="Comparison failed. Please try again.")
 
 @app.get("/api/analyze")
 async def analyze(
@@ -633,13 +638,22 @@ def _analyze_impl(df, game_id, start_date, end_date, seasons, aggregate_by, min_
         # Discrete season-set population filter (e.g. comparing one player's 1995-96 season
         # against a different player's 2001-02 season) - takes precedence over a continuous
         # date range when both are somehow provided.
-        season_list = [int(s.strip()) for s in seasons.split(',') if s.strip()]
+        try:
+            season_list = [int(s.strip()) for s in seasons.split(',') if s.strip()]
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid seasons: {seasons}")
         df = df[df['season'].isin(season_list)].copy()
     elif start_date and end_date:
-        df = df[(df['date'] >= pd.to_datetime(start_date)) & (df['date'] <= pd.to_datetime(end_date))]
+        try:
+            start, end = pd.to_datetime(start_date), pd.to_datetime(end_date)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Dates must be in YYYY-MM-DD format.")
+        if start > end:
+            raise HTTPException(status_code=400, detail="Start date is after end date.")
+        df = df[(df['date'] >= start) & (df['date'] <= end)]
 
     if df.empty:
-        return {"error": "No data found for criteria"}
+        raise HTTPException(status_code=404, detail="No games found for those criteria.")
 
     # Sort by player and date to ensure chronological team ordering
     if 'date' in df.columns:
@@ -702,7 +716,7 @@ def _analyze_impl(df, game_id, start_date, end_date, seasons, aggregate_by, min_
 
     if df_processed.empty:
         logger.warning(f"No players met criteria with min_minutes_pct={pct_val}")
-        return {"error": "No players met the criteria"}
+        raise HTTPException(status_code=404, detail="No players met the minutes threshold. Try lowering it.")
     
     players_after = len(df_processed)
 
@@ -1503,6 +1517,14 @@ def _load_college_comps(season: int) -> pd.DataFrame:
 # SHARED PCA PIPELINE (/api/analyze, /api/compare, /api/college/analyze)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _require_plottable(df: pd.DataFrame, feature_cols: list) -> None:
+    """Raise a 4xx before PCA when there isn't enough to plot (2 components need 2 of each)."""
+    if len(feature_cols) < 2:
+        raise HTTPException(status_code=400, detail="Pick at least two stats to plot.")
+    if len(df) < 2:
+        raise HTTPException(status_code=404, detail="Fewer than two players matched, so there's nothing to plot.")
+
+
 def _pca_project(df: pd.DataFrame, feature_cols: list):
     """StandardScaler → PCA(2) over feature_cols. Returns (coords, fitted PCA)."""
     X = df[feature_cols].fillna(0).replace([np.inf, -np.inf], 0)
@@ -1569,6 +1591,7 @@ def _null_untracked_on_off(players: list) -> None:
 def _run_pca_pipeline(df: pd.DataFrame, feature_cols: list, all_numeric_stats: Optional[list] = None) -> dict:
     """PCA(2) + KMeans clusters + loadings + z-score tooltips, in the /api/analyze response shape.
     Does not modify df."""
+    _require_plottable(df, feature_cols)
     X_pca, pca = _pca_project(df, feature_cols)
     kmeans = KMeans(n_clusters=min(5, len(df)), random_state=42, n_init="auto")
     df = df.copy()
