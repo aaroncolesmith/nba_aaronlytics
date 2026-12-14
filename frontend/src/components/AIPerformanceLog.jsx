@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import { apiErrorMessage } from '../utils/apiError';
 import {
     RefreshCw, TrendingUp, Clock, Star, MessageSquare,
     ChevronUp, ChevronDown, BarChart3, Award, Zap, Filter, Trash2
@@ -142,6 +143,7 @@ export default function AIPerformanceLog() {
     const [entries, setEntries] = useState([]);
     const [summary, setSummary] = useState(null);
     const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState(null);
     const [sortKey, setSortKey] = useState('timestamp');
     const [sortAsc, setSortAsc] = useState(false);
     const [filterModel, setFilterModel] = useState('all');
@@ -151,6 +153,7 @@ export default function AIPerformanceLog() {
 
     const load = useCallback(async () => {
         setLoading(true);
+        setLoadError(null);
         try {
             const [entryRes, sumRes] = await Promise.all([
                 axios.get('/api/ai/log?limit=200'),
@@ -160,6 +163,7 @@ export default function AIPerformanceLog() {
             setSummary(sumRes.data);
         } catch (e) {
             console.error('Failed to load AI log', e);
+            setLoadError(apiErrorMessage(e, "Couldn't load the query log."));
         } finally {
             setLoading(false);
         }
@@ -212,6 +216,12 @@ export default function AIPerformanceLog() {
                     Refresh
                 </button>
             </div>
+
+            {loadError && (
+                <div role="alert" className="bg-red-500/10 border border-red-500/20 rounded-2xl p-4 text-sm text-red-300">
+                    {loadError}
+                </div>
+            )}
 
             {loading && !summary ? (
                 <div className="flex items-center justify-center h-32">

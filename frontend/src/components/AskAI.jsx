@@ -18,6 +18,7 @@ import HeatmapStats from './HeatmapStats';
 import PlayerAdder from './PlayerAdder';
 import { cleanLabel } from '../utils/statDisplay';
 import { adminHeaders, saveAiSettings } from '../utils/adminToken';
+import { apiErrorMessage } from '../utils/apiError';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -862,13 +863,9 @@ const AnalysisDispatchPanel = ({ dispatch, onNewQuery }) => {
             } else {
                 res = await axios.get('/api/analyze', { params: { start_date: startDate, end_date: endDate, min_minutes_pct: minMinutesPct, stats: statsParam } });
             }
-            if (res.data.error) {
-                setError(res.data.error);
-            } else {
-                setAnalysisData(res.data);
-            }
+            setAnalysisData(res.data);
         } catch (e) {
-            setError(e?.response?.data?.detail || 'Analysis failed. Please try again.');
+            setError(apiErrorMessage(e, 'Analysis failed. Please try again.'));
         } finally {
             setLoading(false);
         }
@@ -1270,7 +1267,7 @@ const ModelSelector = ({ model, backend, onChange }) => {
                     }));
                 });
         } catch (e) {
-            setKeyError(`Save failed: ${e.response?.data?.detail || e.message}`);
+            setKeyError(`Save failed: ${apiErrorMessage(e)}`);
         } finally {
             setKeySaving(false);
         }
@@ -1293,7 +1290,7 @@ const ModelSelector = ({ model, backend, onChange }) => {
             onChange(modelId, providerId);
         } catch (e) {
             console.error('Failed to save model', e);
-            window.alert(`Couldn't switch model: ${e.response?.data?.detail || e.message}`);
+            window.alert(`Couldn't switch model: ${apiErrorMessage(e)}`);
         } finally {
             setSaving(false);
         }
@@ -1559,7 +1556,7 @@ export default function AskAI() {
                 fetchInsights(data, finalQuery);
             }
         } catch (err) {
-            setError(err?.response?.data?.detail || 'An error occurred. Please try again.');
+            setError(apiErrorMessage(err, 'An error occurred. Please try again.'));
         } finally {
             setLoading(false);
         }
